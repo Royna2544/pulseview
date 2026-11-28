@@ -1,0 +1,447 @@
+/*
+ * This file is part of the PulseView project.
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program; if not, see <http://www.gnu.org/licenses/>.
+ */
+
+#include <algorithm>
+#include <cstdlib>
+#include <memory>
+#include <vector>
+
+#include <boost/test/unit_test.hpp>
+
+#include <QApplication>
+#include <QElapsedTimer>
+#include <QTimer>
+
+#ifdef ENABLE_DECODE
+#include <libsigrokdecode/libsigrokdecode.h> /* First, so we avoid a _POSIX_C_SOURCE warning. */
+#endif
+
+#include <libsigrokcxx/libsigrokcxx.hpp>
+
+#include "pv/devicemanager.hpp"
+#include "pv/devices/hardwaredevice.hpp"
+#include "pv/logging.hpp"
+#include "pv/session.hpp"
+#include "test/test.hpp"
+
+#ifdef ENABLE_DECODE
+#include "pv/data/decodesignal.hpp"
+#include "pv/data/decode/row.hpp"
+#endif
+
+using std::make_shared;
+using std::shared_ptr;
+using std::vector;
+
+using pv::Session;
+
+/*
+ * The tests use the demo driver. Set PV_TEST_DRIVER (e.g. to "fx2lafw") to
+ * run them against real hardware, PV_TEST_SAMPLERATE to select the rate,
+ * PV_TEST_CHANNELS to enable only the first n logic channels and
+ * PV_TEST_TRIGGER=f to wait for a falling edge on the first channel.
+ */
+namespace {
+
+const char *test_driver()
+{
+	const char *driver = getenv("PV_TEST_DRIVER");
+	return (driver && *driver) ? driver : "demo";
+}
+
+/**
+ * Runs the event loop and records the longest time the GUI thread did not
+ * get to process a 1 ms timer.
+ */
+class EventLoopWatch
+{
+public:
+	EventLoopWatch() :
+		max_gap_ms_(0)
+	{
+		timer_.setInterval(1);
+		QObject::connect(&timer_, &QTimer::timeout, [this]() {
+			max_gap_ms_ = std::max(max_gap_ms_, elapsed_.restart());
+		});
+		elapsed_.start();
+		timer_.start();
+	}
+
+	/// Processes events until pred() holds or timeout_ms passed.
+	template<typename Pred>
+	bool wait_for(Pred pred, int timeout_ms)
+	{
+		QElapsedTimer t;
+		t.start();
+		while (!pred()) {
+			if (t.elapsed() > timeout_ms)
+				return false;
+			QApplication::processEvents(QEventLoop::AllEvents, 1);
+		}
+		return true;
+	}
+
+	qint64 max_gap_ms() const { return max_gap_ms_; }
+	void reset() { max_gap_ms_ = 0; elapsed_.restart(); }
+
+private:
+	QTimer timer_;
+	QElapsedTimer elapsed_;
+	qint64 max_gap_ms_;
+};
+
+struct SessionFixture
+{
+	SessionFixture()
+	{
+		static int argc = 1;
+		static char arg0[] = "pulseview-test";
+		static char *argv[] = { arg0, nullptr };
+		static char platform[] = "QT_QPA_PLATFORM=offscreen";
+
+		if (!QApplication::instance()) {
+			putenv(platform);
+			new QApplication(argc, argv);
+		}
+
+		if (!Session::sr_context) {
+			// Installs the libsigrok log handler, as main() does
+			pv::logging.init();
+			Session::sr_context = sigrok::Context::create();
+		}
+
+		device_manager = make_shared<pv::DeviceManager>(Session::sr_context,
+			test_driver(), false);
+		device = device_manager->user_spec_device();
+		BOOST_REQUIRE_MESSAGE(device, "No device found for driver " << test_driver());
+
+		session = make_shared<Session>(*device_manager, "test");
+
+		QObject::connect(session.get(), &Session::capture_state_changed,
+			[this](int state) { states.push_back(state); });
+	}
+
+	~SessionFixture()
+	{
+		session.reset();
+	}
+
+	bool open_device()
+	{
+		bool done = false, ok = false;
+		session->set_device(device, [&](bool result) { done = true; ok = result; });
+		watch.wait_for([&]() { return done; }, 10000);
+		return ok;
+	}
+
+	void configure(uint64_t limit_samples)
+	{
+		shared_ptr<sigrok::Device> sr_dev = device->device();
+		const char *channels = getenv("PV_TEST_CHANNELS");
+		if (channels && *channels) {
+			unsigned int n = strtoul(channels, nullptr, 0), i = 0;
+			for (auto ch : sr_dev->channels())
+				if (ch->type() == sigrok::ChannelType::LOGIC)
+					ch->set_enabled(i++ < n);
+		}
+
+		const char *rate = getenv("PV_TEST_SAMPLERATE");
+		if (rate && *rate)
+			sr_dev->config_set(sigrok::ConfigKey::SAMPLERATE,
+				Glib::Variant<guint64>::create(strtoull(rate, nullptr, 0)));
+		// 0 means no limit, which is the default
+		if (limit_samples)
+			sr_dev->config_set(sigrok::ConfigKey::LIMIT_SAMPLES,
+				Glib::Variant<guint64>::create(limit_samples));
+	}
+
+	/// Sets a trigger on the first logic channel that never fires.
+	void set_unreachable_trigger()
+	{
+		shared_ptr<sigrok::Device> sr_dev = device->device();
+		shared_ptr<sigrok::Channel> channel;
+		for (auto ch : sr_dev->channels())
+			if (ch->type() == sigrok::ChannelType::LOGIC) {
+				channel = ch;
+				break;
+			}
+		BOOST_REQUIRE(channel);
+
+		// The demo driver can keep all logic channels low
+		if (device->hardware_device()->driver()->name() == "demo")
+			for (auto& entry : sr_dev->channel_groups())
+				if (entry.first == "Logic")
+					entry.second->config_set(sigrok::ConfigKey::PATTERN_MODE,
+						Glib::Variant<Glib::ustring>::create("all-low"));
+
+		const char *match = getenv("PV_TEST_TRIGGER");
+		const sigrok::TriggerMatchType *type = (match && *match == 'f') ?
+			sigrok::TriggerMatchType::FALLING : sigrok::TriggerMatchType::ONE;
+
+		shared_ptr<sigrok::Trigger> trigger =
+			Session::sr_context->create_trigger("pv-test");
+		trigger->add_stage()->add_match(channel, type);
+		session->session()->set_trigger(trigger);
+	}
+
+	bool wait_state(int state, int timeout_ms)
+	{
+		return watch.wait_for([&]() {
+			return session->get_capture_state() == state; }, timeout_ms);
+	}
+
+	shared_ptr<pv::DeviceManager> device_manager;
+	shared_ptr<pv::devices::HardwareDevice> device;
+	shared_ptr<Session> session;
+	vector<int> states;
+	EventLoopWatch watch;
+};
+
+}  // namespace
+
+BOOST_FIXTURE_TEST_SUITE(SessionTest, SessionFixture)
+
+BOOST_AUTO_TEST_CASE(OpenIsAsynchronous)
+{
+	bool done = false;
+	session->set_device(device, [&](bool) { done = true; });
+
+	// set_device() returns before the device is open
+	BOOST_CHECK(!done);
+	BOOST_CHECK(session->device_opening());
+	BOOST_CHECK(!session->device());
+
+	BOOST_REQUIRE(watch.wait_for([&]() { return done; }, 10000));
+	BOOST_CHECK(!session->device_opening());
+	BOOST_CHECK(session->device() == device);
+	BOOST_CHECK(!session->signalbases().empty());
+}
+
+BOOST_AUTO_TEST_CASE(RunToCompletion)
+{
+	BOOST_REQUIRE(open_device());
+	configure(100000);
+
+	watch.reset();
+	session->start_capture([](const QString) {});
+	BOOST_CHECK_EQUAL(session->get_capture_state(), Session::Starting);
+
+	BOOST_REQUIRE(watch.wait_for([&]() {
+		return Session::is_idle(session->get_capture_state()); }, 10000));
+	BOOST_CHECK_EQUAL(session->get_capture_state(), Session::Stopped);
+	BOOST_CHECK(session->last_error().isEmpty());
+	BOOST_CHECK_EQUAL(session->get_segment_sample_count(0), 100000u);
+
+	BOOST_REQUIRE(states.size() >= 3);
+	BOOST_CHECK_EQUAL(states.front(), Session::Starting);
+	BOOST_CHECK(std::find(states.begin(), states.end(), Session::Running) != states.end());
+	BOOST_CHECK_EQUAL(states.back(), Session::Stopped);
+	BOOST_TEST_MESSAGE("RunToCompletion: max GUI stall " << watch.max_gap_ms() << " ms");
+}
+
+BOOST_AUTO_TEST_CASE(StopWhileAwaitingTrigger)
+{
+	BOOST_REQUIRE(open_device());
+	configure(0);
+	set_unreachable_trigger();
+
+	session->start_capture([](const QString) {});
+	BOOST_REQUIRE(wait_state(Session::AwaitingTrigger, 10000));
+
+	// Keep waiting for the trigger for a while
+	BOOST_CHECK(!watch.wait_for([&]() {
+		return session->get_capture_state() != Session::AwaitingTrigger; }, 1000));
+
+	watch.reset();
+	QElapsedTimer t;
+	t.start();
+	session->stop_capture();
+	const qint64 stop_call_ms = t.elapsed();
+	BOOST_CHECK_EQUAL(session->get_capture_state(), Session::Stopping);
+
+	BOOST_REQUIRE(wait_state(Session::Stopped, 10000));
+	BOOST_TEST_MESSAGE("StopWhileAwaitingTrigger: stop_capture() took " << stop_call_ms
+		<< " ms, stopped after " << t.elapsed() << " ms, max GUI stall "
+		<< watch.max_gap_ms() << " ms");
+	BOOST_CHECK(stop_call_ms < 50);
+	BOOST_CHECK(watch.max_gap_ms() < 100);
+}
+
+BOOST_AUTO_TEST_CASE(StopWhileStarting)
+{
+	BOOST_REQUIRE(open_device());
+	configure(0);
+	set_unreachable_trigger();
+
+	session->start_capture([](const QString) {});
+	session->stop_capture();
+
+	BOOST_REQUIRE(wait_state(Session::Stopped, 10000));
+	BOOST_CHECK(std::find(states.begin(), states.end(), Session::Stopping) != states.end());
+}
+
+BOOST_AUTO_TEST_CASE(RestartAndReopenAreDeferred)
+{
+	BOOST_REQUIRE(open_device());
+	configure(0);
+	set_unreachable_trigger();
+
+	session->start_capture([](const QString) {});
+	BOOST_REQUIRE(wait_state(Session::AwaitingTrigger, 10000));
+
+	// Selecting the device again stops the capture first and reopens the
+	// device once the acquisition ended
+	bool reopened = false;
+	session->set_device(device, [&](bool ok) { reopened = ok; });
+	BOOST_CHECK_EQUAL(session->get_capture_state(), Session::Stopping);
+	BOOST_REQUIRE(watch.wait_for([&]() { return reopened; }, 10000));
+	BOOST_CHECK_EQUAL(session->get_capture_state(), Session::Stopped);
+	BOOST_CHECK(session->device() == device);
+}
+
+BOOST_AUTO_TEST_CASE(DriverErrorIsReported)
+{
+	// Needs a device that rejects a configuration only when starting
+	if (device->hardware_device()->driver()->name() != "fx2lafw")
+		return;
+
+	BOOST_REQUIRE(open_device());
+
+	// 16 channels cannot be sampled at 24 MHz
+	shared_ptr<sigrok::Device> sr_dev = device->device();
+	for (auto ch : sr_dev->channels())
+		ch->set_enabled(true);
+	sr_dev->config_set(sigrok::ConfigKey::SAMPLERATE,
+		Glib::Variant<guint64>::create(24000000));
+
+	QString reported;
+	session->start_capture([&](const QString msg) { reported = msg; });
+
+	BOOST_REQUIRE(wait_state(Session::Failed, 10000));
+	BOOST_TEST_MESSAGE("DriverErrorIsReported: " << reported);
+	BOOST_CHECK(reported.contains("16-bit samples"));
+	BOOST_CHECK(reported == session->last_error());
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+#ifdef ENABLE_DECODE
+namespace {
+
+struct DecodeFixture : public SessionFixture
+{
+	DecodeFixture()
+	{
+		static bool srd_ready = false;
+		if (!srd_ready) {
+			BOOST_REQUIRE(srd_init(nullptr) == SRD_OK);
+			srd_decoder_load_all();
+			srd_ready = true;
+		}
+	}
+
+	/// Captures n samples of random data on the demo device.
+	void capture_random(uint64_t n)
+	{
+		BOOST_REQUIRE(open_device());
+		for (auto& entry : device->device()->channel_groups())
+			if (entry.first == "Logic")
+				entry.second->config_set(sigrok::ConfigKey::PATTERN_MODE,
+					Glib::Variant<Glib::ustring>::create("random"));
+		configure(n);
+
+		session->start_capture([](const QString) {});
+		BOOST_REQUIRE(watch.wait_for([&]() {
+			return Session::is_idle(session->get_capture_state()); }, 60000));
+		BOOST_REQUIRE_EQUAL(session->get_segment_sample_count(0), n);
+	}
+
+	/// Adds an SPI decoder on the first logic channels.
+	shared_ptr<pv::data::DecodeSignal> add_spi_decoder()
+	{
+		shared_ptr<pv::data::DecodeSignal> ds = session->add_decode_signal();
+		ds->stack_decoder(srd_decoder_get_by_id("spi"), false);
+
+		vector< shared_ptr<pv::data::SignalBase> > logic;
+		for (auto& sb : session->signalbases())
+			if (sb->type() == pv::data::SignalBase::LogicChannel)
+				logic.push_back(sb);
+
+		// clk, miso, mosi, cs#
+		uint16_t i = 0;
+		for (const auto& ch : ds->get_channels())
+			if (i < 4 && i < logic.size()) {
+				ds->assign_signal(ch.id, logic[i]);
+				i++;
+			}
+
+		return ds;
+	}
+
+	bool decode_done(shared_ptr<pv::data::DecodeSignal> ds, uint64_t n)
+	{
+		return (uint64_t)ds->get_decoded_sample_count(0, false) >= n;
+	}
+};
+
+}  // namespace
+
+BOOST_FIXTURE_TEST_SUITE(DecodeTest, DecodeFixture)
+
+BOOST_AUTO_TEST_CASE(RestartWhileDecoding)
+{
+	if (device->hardware_device()->driver()->name() != "demo")
+		return;
+
+	const uint64_t n = 4000000;
+	capture_random(n);
+
+	shared_ptr<pv::data::DecodeSignal> ds = add_spi_decoder();
+
+	qint64 max_restart_ms = 0;
+	for (int i = 0; i < 5; i++) {
+		ds->begin_decode();
+		// Let it decode for a while, then restart while busy
+		BOOST_REQUIRE(watch.wait_for([&]() {
+			return ds->get_decoded_sample_count(0, false) > (int64_t)(n / 20); }, 60000));
+		BOOST_REQUIRE(!decode_done(ds, n));
+
+		QElapsedTimer t;
+		t.start();
+		ds->begin_decode();
+		max_restart_ms = std::max(max_restart_ms, t.elapsed());
+	}
+
+	QElapsedTimer t;
+	t.start();
+	watch.reset();
+	BOOST_REQUIRE(watch.wait_for([&]() { return decode_done(ds, n); }, 120000));
+
+	uint64_t annotations = 0;
+	for (const pv::data::decode::Row* row : ds->get_rows())
+		annotations += ds->get_annotation_count(row, 0);
+
+	BOOST_TEST_MESSAGE("RestartWhileDecoding: begin_decode() blocked up to "
+		<< max_restart_ms << " ms; full decode of " << n << " samples took "
+		<< t.elapsed() << " ms, " << annotations << " annotations, max GUI stall "
+		<< watch.max_gap_ms() << " ms");
+	BOOST_CHECK(annotations > 0);
+	BOOST_CHECK(ds->get_error_message().isEmpty());
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+#endif
