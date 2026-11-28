@@ -131,8 +131,10 @@ struct SessionFixture
 
 		session = make_shared<Session>(*device_manager, "test");
 
+		// The state also changes on the device thread; the context object
+		// makes this a queued call on the GUI thread
 		QObject::connect(session.get(), &Session::capture_state_changed,
-			[this](int state) { states.push_back(state); });
+			session.get(), [this](int state) { states.push_back(state); });
 	}
 
 	~SessionFixture()
