@@ -20,6 +20,7 @@
 #include "logging.hpp"
 #include "globalsettings.hpp"
 
+#include <algorithm>
 #include <iostream>
 
 #ifdef ENABLE_DECODE
@@ -70,8 +71,8 @@ void Logging::init()
 {
 	GlobalSettings settings;
 
-	buffer_size_ =
-		settings.value(GlobalSettings::Key_Log_BufferSize).toInt();
+	buffer_size_ = std::max(MIN_BUFFER_SIZE,
+		settings.value(GlobalSettings::Key_Log_BufferSize).toInt());
 
 	buffer_.reserve(buffer_size_);
 
@@ -170,8 +171,13 @@ int Logging::log_sr(void *cb_data, int loglevel, const char *format, va_list arg
 	va_end(args2);
 
 	char *text = g_strdup_vprintf(format, args);
-	logging.log(QString::fromUtf8(text), LogSource_sr);
+	const QString s = QString::fromUtf8(text);
 	g_free(text);
+
+	if (loglevel <= SR_LOG_WARN)
+		LogCapture::record(loglevel <= SR_LOG_ERR, s);
+
+	logging.log(s, LogSource_sr);
 
 	return SR_OK;
 }
@@ -191,6 +197,10 @@ int Logging::log_srd(void *cb_data, int loglevel, const char *format, va_list ar
 	char *text = g_strdup_vprintf(format, args);
 
 	QString s = QString::fromUtf8(text);
+
+	if (loglevel <= SRD_LOG_WARN)
+		LogCapture::record(loglevel <= SRD_LOG_ERR, s.trimmed());
+
 #if QT_VERSION >= QT_VERSION_CHECK(5, 14, 0)
 	for (QString& substring : s.split("\n", Qt::SkipEmptyParts))
 			logging.log(substring, LogSource_srd);
@@ -215,6 +225,48 @@ void Logging::on_setting_changed(const QString &key, const QVariant &value)
 		buffer_size_ = value.toInt();
 		buffer_.reserve(buffer_size_);
 	}
+}
+
+const int LogCapture::MAX_MESSAGES = 20;
+
+static thread_local LogCapture *current_log_capture = nullptr;
+
+LogCapture::LogCapture() :
+	prev_(current_log_capture)
+{
+	current_log_capture = this;
+}
+
+LogCapture::~LogCapture()
+{
+	current_log_capture = prev_;
+}
+
+const QStringList& LogCapture::errors() const
+{
+	return errors_;
+}
+
+const QStringList& LogCapture::warnings() const
+{
+	return warnings_;
+}
+
+QString LogCapture::text() const
+{
+	return (errors_ + warnings_).join("\n");
+}
+
+void LogCapture::record(bool is_error, const QString &text)
+{
+	LogCapture *const capture = current_log_capture;
+
+	if (!capture || text.isEmpty())
+		return;
+
+	QStringList &list = is_error ? capture->errors_ : capture->warnings_;
+	if (list.size() < MAX_MESSAGES)
+		list.append(text);
 }
 
 } // namespace pv

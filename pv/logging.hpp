@@ -80,6 +80,37 @@ private:
 
 extern Logging logging;
 
+/**
+ * Collects the libsigrok and libsigrokdecode errors and warnings that are
+ * logged by the current thread while an instance exists, e.g. while a
+ * device is opened or an acquisition runs. Instances may be nested, the
+ * innermost one receives the messages.
+ */
+class LogCapture
+{
+public:
+	static const int MAX_MESSAGES;
+
+public:
+	LogCapture();
+	~LogCapture();
+
+	LogCapture(const LogCapture&) = delete;
+	LogCapture& operator=(const LogCapture&) = delete;
+
+	const QStringList& errors() const;
+	const QStringList& warnings() const;
+
+	/// Errors followed by warnings, one per line.
+	QString text() const;
+
+	static void record(bool is_error, const QString &text);
+
+private:
+	LogCapture *prev_;
+	QStringList errors_, warnings_;
+};
+
 } // namespace pv
 
 #endif // PULSEVIEW_PV_LOGGING_HPP
