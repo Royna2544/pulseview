@@ -163,18 +163,22 @@ bool DecodeSignal::toggle_decoder_visibility(int index)
 	return state;
 }
 
-void DecodeSignal::reset_decode(bool shutting_down)
+void DecodeSignal::stop_decode_threads()
 {
 	resume_decode();  // Make sure the decode thread isn't blocked by pausing
-
-	if (stack_config_changed_ || shutting_down)
-		stop_srd_session();
-	else
-		terminate_srd_session();
 
 	if (decode_thread_.joinable()) {
 		decode_interrupt_ = true;
 		decode_input_cond_.notify_one();
+
+		// Abort the chunk the decoders are working on, rather than
+		// waiting for them to process it
+		{
+			lock_guard<recursive_mutex> lock(srd_session_mutex_);
+			if (srd_session_)
+				srd_session_terminate_reset(srd_session_);
+		}
+
 		decode_thread_.join();
 	}
 
@@ -183,6 +187,16 @@ void DecodeSignal::reset_decode(bool shutting_down)
 		logic_mux_cond_.notify_one();
 		logic_mux_thread_.join();
 	}
+}
+
+void DecodeSignal::reset_decode(bool shutting_down)
+{
+	stop_decode_threads();
+
+	if (stack_config_changed_ || shutting_down)
+		stop_srd_session();
+	else
+		terminate_srd_session();
 
 	current_segment_id_ = 0;
 	segments_.clear();
@@ -205,18 +219,6 @@ void DecodeSignal::reset_decode(bool shutting_down)
 
 void DecodeSignal::begin_decode()
 {
-	if (decode_thread_.joinable()) {
-		decode_interrupt_ = true;
-		decode_input_cond_.notify_one();
-		decode_thread_.join();
-	}
-
-	if (logic_mux_thread_.joinable()) {
-		logic_mux_interrupt_ = true;
-		logic_mux_cond_.notify_one();
-		logic_mux_thread_.join();
-	}
-
 	reset_decode();
 
 	if (stack_.size() == 0) {
@@ -1322,7 +1324,9 @@ void DecodeSignal::decode_data(
 
 		if (srd_session_send(srd_session_, i, chunk_end, chunk,
 				data_size, unit_size) != SRD_OK) {
-			set_error_message(tr("Decoder reported an error"));
+			// The send fails when stop_decode_threads() aborted it
+			if (!decode_interrupt_)
+				set_error_message(tr("Decoder reported an error"));
 			decode_interrupt_ = true;
 		}
 
@@ -1441,6 +1445,8 @@ void DecodeSignal::decode_proc()
 
 void DecodeSignal::start_srd_session()
 {
+	lock_guard<recursive_mutex> lock(srd_session_mutex_);
+
 	// If there were stack changes, the session has been destroyed by now, so if
 	// it hasn't been destroyed, we can just reset and re-use it
 	if (srd_session_) {
@@ -1515,6 +1521,8 @@ void DecodeSignal::start_srd_session()
 
 void DecodeSignal::terminate_srd_session()
 {
+	lock_guard<recursive_mutex> lock(srd_session_mutex_);
+
 	// Call the "terminate and reset" routine for the decoder stack
 	// (if available). This does not harm those stacks which already
 	// have completed their operation, and reduces response time for
@@ -1540,6 +1548,8 @@ void DecodeSignal::terminate_srd_session()
 
 void DecodeSignal::stop_srd_session()
 {
+	lock_guard<recursive_mutex> lock(srd_session_mutex_);
+
 	if (srd_session_) {
 		// Destroy the session
 		srd_session_destroy(srd_session_);
@@ -1587,6 +1597,8 @@ void DecodeSignal::disconnect_input_notifiers()
 
 void DecodeSignal::create_decode_segment()
 {
+	lock_guard<mutex> lock(output_mutex_);
+
 	// Create annotation segment
 	segments_.emplace_back();
 

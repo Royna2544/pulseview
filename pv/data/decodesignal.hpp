@@ -42,6 +42,7 @@ using std::condition_variable;
 using std::deque;
 using std::map;
 using std::mutex;
+using std::recursive_mutex;
 using std::vector;
 using std::shared_ptr;
 
@@ -84,8 +85,8 @@ struct DecodeSegment
 
 	map<const Row*, RowData> annotation_rows;  // Note: Row is the same for all segments while RowData is not
 	pv::util::Timestamp start_time;
-	double samplerate;
-	int64_t samples_decoded_incl, samples_decoded_excl;
+	double samplerate = 0;
+	int64_t samples_decoded_incl = 0, samples_decoded_excl = 0;
 	vector<DecodeBinaryClass> binary_classes;
 	deque<const Annotation*> all_annotations;
 };
@@ -217,6 +218,8 @@ private:
 		const shared_ptr<const LogicSegment> input_segment);
 	void decode_proc();
 
+	void stop_decode_threads();
+
 	void start_srd_session();
 	void terminate_srd_session();
 	void stop_srd_session();
@@ -266,6 +269,10 @@ private:
 	uint32_t current_segment_id_;
 
 	mutable mutex input_mutex_, output_mutex_, decode_pause_mutex_, logic_mux_mutex_;
+
+	/// Serializes creating, terminating and destroying srd_session_.
+	/// srd_session_send() is called without it, so that it can be aborted.
+	mutable recursive_mutex srd_session_mutex_;
 	mutable condition_variable decode_input_cond_, decode_pause_cond_,
 		logic_mux_cond_;
 
