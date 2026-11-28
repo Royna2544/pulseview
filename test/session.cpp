@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <deque>
 #include <memory>
 #include <vector>
 
@@ -496,6 +497,53 @@ BOOST_AUTO_TEST_CASE(RestartWhileDecoding)
 		<< t.elapsed() << " ms, " << annotations << " annotations, max GUI stall "
 		<< watch.max_gap_ms() << " ms");
 	BOOST_CHECK(annotations > 0);
+	BOOST_CHECK(ds->get_error_message().isEmpty());
+}
+
+BOOST_AUTO_TEST_CASE(QueriesWhileDecoding)
+{
+	if (device->hardware_device()->driver()->name() != "demo")
+		return;
+
+	const uint64_t n = 4000000;
+	capture_random(n);
+	shared_ptr<pv::data::DecodeSignal> ds = add_spi_decoder();
+
+	// Undisturbed decode for reference
+	QElapsedTimer t;
+	t.start();
+	ds->begin_decode();
+	BOOST_REQUIRE(watch.wait_for([&]() { return decode_done(ds, n); }, 120000));
+	const qint64 quiet_ms = t.elapsed();
+
+	// Decode again while the GUI thread queries like a repainting trace
+	// view: decoded sample count, then a window's annotations of every row
+	ds->begin_decode();
+	t.restart();
+	int64_t max_query_ns = 0, total_query_ns = 0, queries = 0, slow = 0;
+	QElapsedTimer q;
+	while (!decode_done(ds, n) && t.elapsed() < 120000) {
+		q.start();
+		const int64_t decoded = ds->get_decoded_sample_count(0, false);
+		const uint64_t start = (decoded > 20000) ? decoded - 20000 : 0;
+		for (const pv::data::decode::Row* row : ds->get_rows()) {
+			std::deque<const pv::data::decode::Annotation*> anns;
+			ds->get_annotation_subset(anns, row, 0, start, start + 20000);
+		}
+		const int64_t ns = q.nsecsElapsed();
+		max_query_ns = std::max(max_query_ns, ns);
+		slow += (ns > 1000000);
+		total_query_ns += ns;
+		if ((++queries % 64) == 0)
+			QApplication::processEvents();
+	}
+	const qint64 busy_ms = t.elapsed();
+	BOOST_REQUIRE(decode_done(ds, n));
+
+	BOOST_TEST_MESSAGE("QueriesWhileDecoding: decode " << quiet_ms << " ms quiet, "
+		<< busy_ms << " ms with " << queries << " GUI queries; query max "
+		<< max_query_ns / 1000 << " us, mean " << total_query_ns / std::max<int64_t>(queries, 1)
+		<< " ns, " << slow << " over 1 ms");
 	BOOST_CHECK(ds->get_error_message().isEmpty());
 }
 

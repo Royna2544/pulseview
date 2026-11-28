@@ -218,6 +218,12 @@ private:
 		const shared_ptr<const LogicSegment> input_segment);
 	void decode_proc();
 
+	void notify_decode_input();
+	/// Waits for a notification newer than seen, or an interrupt.
+	void wait_decode_input(uint64_t &seen);
+	void notify_logic_mux();
+	void wait_logic_mux(uint64_t &seen);
+
 	void stop_decode_threads();
 
 	void start_srd_session();
@@ -279,7 +285,12 @@ private:
 	std::thread decode_thread_, logic_mux_thread_;
 	atomic<bool> decode_interrupt_, logic_mux_interrupt_;
 
-	bool decode_paused_;
+	// Incremented under input_mutex_ / logic_mux_mutex_ on every
+	// notification, so that a waiting thread cannot miss one that is sent
+	// between checking for work and starting to wait
+	uint64_t decode_input_gen_, logic_mux_gen_;
+
+	atomic<bool> decode_paused_;
 
 	map<const srd_decoder*, shared_ptr<Logic>> output_logic_;
 	map<const srd_decoder*, vector<uint8_t>> output_logic_muxed_data_;

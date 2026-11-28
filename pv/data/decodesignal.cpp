@@ -62,7 +62,12 @@ DecodeSignal::DecodeSignal(pv::Session &session) :
 	srd_session_(nullptr),
 	logic_mux_data_invalid_(false),
 	stack_config_changed_(true),
-	current_segment_id_(0)
+	current_segment_id_(0),
+	decode_interrupt_(false),
+	logic_mux_interrupt_(false),
+	decode_input_gen_(0),
+	logic_mux_gen_(0),
+	decode_paused_(false)
 {
 	connect(&session_, SIGNAL(capture_state_changed(int)),
 		this, SLOT(on_capture_state_changed(int)));
@@ -169,7 +174,7 @@ void DecodeSignal::stop_decode_threads()
 
 	if (decode_thread_.joinable()) {
 		decode_interrupt_ = true;
-		decode_input_cond_.notify_one();
+		notify_decode_input();
 
 		// Abort the chunk the decoders are working on, rather than
 		// waiting for them to process it
@@ -184,7 +189,7 @@ void DecodeSignal::stop_decode_threads()
 
 	if (logic_mux_thread_.joinable()) {
 		logic_mux_interrupt_ = true;
-		logic_mux_cond_.notify_one();
+		notify_logic_mux();
 		logic_mux_thread_.join();
 	}
 }
@@ -272,16 +277,51 @@ void DecodeSignal::begin_decode()
 
 void DecodeSignal::pause_decode()
 {
+	lock_guard<mutex> lock(decode_pause_mutex_);
 	decode_paused_ = true;
 }
 
 void DecodeSignal::resume_decode()
 {
-	// Manual unlocking is done before notifying, to avoid waking up the
-	// waiting thread only to block again (see notify_one for details)
-	decode_pause_mutex_.unlock();
+	{
+		lock_guard<mutex> lock(decode_pause_mutex_);
+		decode_paused_ = false;
+	}
 	decode_pause_cond_.notify_one();
-	decode_paused_ = false;
+}
+
+void DecodeSignal::notify_decode_input()
+{
+	{
+		lock_guard<mutex> lock(input_mutex_);
+		decode_input_gen_++;
+	}
+	decode_input_cond_.notify_one();
+}
+
+void DecodeSignal::wait_decode_input(uint64_t &seen)
+{
+	unique_lock<mutex> lock(input_mutex_);
+	decode_input_cond_.wait(lock, [&]() {
+		return decode_interrupt_ || (decode_input_gen_ != seen); });
+	seen = decode_input_gen_;
+}
+
+void DecodeSignal::notify_logic_mux()
+{
+	{
+		lock_guard<mutex> lock(logic_mux_mutex_);
+		logic_mux_gen_++;
+	}
+	logic_mux_cond_.notify_one();
+}
+
+void DecodeSignal::wait_logic_mux(uint64_t &seen)
+{
+	unique_lock<mutex> lock(logic_mux_mutex_);
+	logic_mux_cond_.wait(lock, [&]() {
+		return logic_mux_interrupt_ || (logic_mux_gen_ != seen); });
+	seen = logic_mux_gen_;
 }
 
 bool DecodeSignal::is_paused() const
@@ -1209,13 +1249,13 @@ void DecodeSignal::mux_logic_samples(uint32_t segment_id, const int64_t start, c
 
 void DecodeSignal::logic_mux_proc()
 {
+	uint64_t seen = 0;
 	uint32_t input_segment_count;
 	do {
 		input_segment_count = get_input_segment_count();
 		if (input_segment_count == 0) {
 			// Wait for input data
-			unique_lock<mutex> logic_mux_lock(logic_mux_mutex_);
-			logic_mux_cond_.wait(logic_mux_lock);
+			wait_logic_mux(seen);
 		}
 	} while ((!logic_mux_interrupt_) && (input_segment_count == 0));
 
@@ -1260,7 +1300,7 @@ void DecodeSignal::logic_mux_proc()
 					processed_samples += sample_count;
 
 					// ...and process the newly muxed logic data
-					decode_input_cond_.notify_one();
+					notify_decode_input();
 				} while (!logic_mux_interrupt_ && (processed_samples < samples_to_process));
 			}
 		} while (!logic_mux_interrupt_ && (samples_to_process > 0));
@@ -1286,13 +1326,11 @@ void DecodeSignal::logic_mux_proc()
 					output_segment->set_samplerate(get_input_samplerate(segment_id));
 				} else {
 					// Wait for more input data if we're processing the currently last segment
-					unique_lock<mutex> logic_mux_lock(logic_mux_mutex_);
-					logic_mux_cond_.wait(logic_mux_lock);
+					wait_logic_mux(seen);
 				}
 			} else {
 				// Input segments aren't all complete yet but samples_to_process is 0, wait for more input data
-				unique_lock<mutex> logic_mux_lock(logic_mux_mutex_);
-				logic_mux_cond_.wait(logic_mux_lock);
+				wait_logic_mux(seen);
 			}
 		}
 	} while (!logic_mux_interrupt_);
@@ -1344,21 +1382,22 @@ void DecodeSignal::decode_data(
 
 		if (decode_paused_) {
 			unique_lock<mutex> pause_wait_lock(decode_pause_mutex_);
-			decode_pause_cond_.wait(pause_wait_lock);
+			decode_pause_cond_.wait(pause_wait_lock, [&]() {
+				return !decode_paused_ || decode_interrupt_; });
 		}
 	}
 }
 
 void DecodeSignal::decode_proc()
 {
+	uint64_t seen = 0;
 	current_segment_id_ = 0;
 
 	// If there is no input data available yet, wait until it is or we're interrupted
 	do {
 		if (logic_mux_data_->logic_segments().size() == 0) {
 			// Wait for input data
-			unique_lock<mutex> input_wait_lock(input_mutex_);
-			decode_input_cond_.wait(input_wait_lock);
+			wait_decode_input(seen);
 		}
 	} while ((!decode_interrupt_) && (logic_mux_data_->logic_segments().size() == 0));
 
@@ -1430,13 +1469,11 @@ void DecodeSignal::decode_proc()
 						decode_finished();
 
 					// Wait for more input data
-					unique_lock<mutex> input_wait_lock(input_mutex_);
-					decode_input_cond_.wait(input_wait_lock);
+					wait_decode_input(seen);
 				}
 			} else {
 				// Input segment isn't complete yet but samples_to_process is 0, wait for more input data
-				unique_lock<mutex> input_wait_lock(input_mutex_);
-				decode_input_cond_.wait(input_wait_lock);
+				wait_decode_input(seen);
 			}
 
 		}
@@ -1873,13 +1910,14 @@ void DecodeSignal::on_data_received()
 	if (!logic_mux_thread_.joinable())
 		begin_decode();
 	else
-		logic_mux_cond_.notify_one();
+		notify_logic_mux();
 }
 
 void DecodeSignal::on_input_segment_completed()
 {
-	if (!logic_mux_thread_.joinable())
-		logic_mux_cond_.notify_one();
+	// The muxer waits for this to mark its output segment complete
+	if (logic_mux_thread_.joinable())
+		notify_logic_mux();
 }
 
 void DecodeSignal::on_annotation_visibility_changed()
