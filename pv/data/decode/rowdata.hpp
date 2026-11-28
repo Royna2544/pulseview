@@ -74,6 +74,19 @@ public:
 
 	const Annotation* emplace_annotation(srd_proto_data *pdata);
 
+	/**
+	 * Returns the stored copy of a NULL-terminated list of annotation texts.
+	 * Only called by the decode thread; the returned storage stays valid
+	 * and unchanged for the lifetime of this object, so it can be called
+	 * without holding the lock that protects the annotations.
+	 */
+	const vector<QString>* intern_texts(const char* const* ann_texts);
+
+	/// Inserts an annotation, keeping the list sorted by start sample.
+	const Annotation* emplace_annotation(uint64_t start_sample,
+		uint64_t end_sample, const vector<QString>* texts,
+		uint32_t ann_class_id);
+
 private:
 	/// Updates the index for the annotations from position pos onwards.
 	void update_index(size_t pos);

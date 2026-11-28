@@ -54,6 +54,7 @@ namespace data {
 const double DecodeSignal::DecodeMargin = 1.0;
 const double DecodeSignal::DecodeThreshold = 0.2;
 const int64_t DecodeSignal::DecodeChunkLength = 256 * 1024;
+const size_t DecodeSignal::AnnotationFlushBatch = 1024;
 
 
 DecodeSignal::DecodeSignal(pv::Session &session) :
@@ -67,7 +68,8 @@ DecodeSignal::DecodeSignal(pv::Session &session) :
 	logic_mux_interrupt_(false),
 	decode_input_gen_(0),
 	logic_mux_gen_(0),
-	decode_paused_(false)
+	decode_paused_(false),
+	output_readers_waiting_(0)
 {
 	connect(&session_, SIGNAL(capture_state_changed(int)),
 		this, SLOT(on_capture_state_changed(int)));
@@ -556,7 +558,7 @@ int64_t DecodeSignal::get_working_sample_count(uint32_t segment_id) const
 int64_t DecodeSignal::get_decoded_sample_count(uint32_t segment_id,
 	bool include_processing) const
 {
-	lock_guard<mutex> decode_lock(output_mutex_);
+	unique_lock<mutex> decode_lock = lock_output_for_reading();
 
 	int64_t result = 0;
 
@@ -605,6 +607,8 @@ vector<const Row*> DecodeSignal::get_rows(bool visible_only) const
 
 uint64_t DecodeSignal::get_annotation_count(const Row* row, uint32_t segment_id) const
 {
+	unique_lock<mutex> lock = lock_output_for_reading();
+
 	if (segment_id >= segments_.size())
 		return 0;
 
@@ -625,7 +629,7 @@ void DecodeSignal::get_annotation_subset(deque<const Annotation*> &dest,
 	const Row* row, uint32_t segment_id, uint64_t start_sample,
 	uint64_t end_sample) const
 {
-	lock_guard<mutex> lock(output_mutex_);
+	unique_lock<mutex> lock = lock_output_for_reading();
 
 	if (segment_id >= segments_.size())
 		return;
@@ -1370,6 +1374,12 @@ void DecodeSignal::decode_data(
 
 		delete[] chunk;
 
+		// An aborted chunk's annotations are dropped with the segments
+		if (decode_interrupt_)
+			pending_annotations_.clear();
+		else
+			flush_pending_annotations();
+
 		{
 			lock_guard<mutex> lock(output_mutex_);
 			// Now that all samples are processed, the exclusive sample count catches up
@@ -1392,6 +1402,7 @@ void DecodeSignal::decode_proc()
 {
 	uint64_t seen = 0;
 	current_segment_id_ = 0;
+	pending_annotations_.clear();
 
 	// If there is no input data available yet, wait until it is or we're interrupted
 	do {
@@ -1438,6 +1449,7 @@ void DecodeSignal::decode_proc()
 				// the input data, which may result in more
 				// annotations being emitted
 				(void)srd_session_send_eof(srd_session_);
+				flush_pending_annotations();
 				new_annotations();
 #endif
 
@@ -1668,8 +1680,6 @@ void DecodeSignal::annotation_callback(srd_proto_data *pdata, void *decode_signa
 	if (ds->segments_.empty())
 		return;
 
-	lock_guard<mutex> lock(ds->output_mutex_);
-
 	// Get the decoder and the annotation data
 	assert(pdata->pdo);
 	assert(pdata->pdo->di);
@@ -1696,22 +1706,67 @@ void DecodeSignal::annotation_callback(srd_proto_data *pdata, void *decode_signa
 	if (!row)
 		row = dec->get_row_by_id(0);
 
-	RowData& row_data = ds->segments_[ds->current_segment_id_].annotation_rows.at(row);
+	// Only the decode thread changes segments_ and the rows, so this needs no
+	// lock; the annotation is added under output_mutex_ when the batch is
+	// flushed after the current chunk
+	DecodeSegment& segment = ds->segments_[ds->current_segment_id_];
+	RowData& row_data = segment.annotation_rows.at(row);
+
+	ds->pending_annotations_.push_back({&segment, &row_data,
+		pdata->start_sample, pdata->end_sample,
+		row_data.intern_texts(pda->ann_text), (uint32_t)pda->ann_class});
+}
+
+void DecodeSignal::flush_pending_annotations()
+{
+	auto it = pending_annotations_.begin();
+	while (it != pending_annotations_.end()) {
+		// Hold the lock for a bounded number of annotations at a time so
+		// that the GUI thread can get in between
+		const auto batch_end = it + std::min<ptrdiff_t>(
+			AnnotationFlushBatch, pending_annotations_.end() - it);
+
+		{
+			lock_guard<mutex> lock(output_mutex_);
+			for (; it != batch_end; it++)
+				insert_annotation(*it);
+		}
+
+		// A waiting reader would otherwise rarely win against re-locking
+		// right away, and wait for the whole flush
+		while (output_readers_waiting_ > 0)
+			std::this_thread::yield();
+	}
+
+	pending_annotations_.clear();
+}
+
+unique_lock<mutex> DecodeSignal::lock_output_for_reading() const
+{
+	output_readers_waiting_++;
+	unique_lock<mutex> lock(output_mutex_);
+	output_readers_waiting_--;
+	return lock;
+}
+
+void DecodeSignal::insert_annotation(const PendingAnnotation& p)
+{
+	RowData& row_data = *p.row_data;
 
 	// Add the annotation to the row
-	const Annotation* ann = row_data.emplace_annotation(pdata);
+	const Annotation* ann = row_data.emplace_annotation(p.start_sample,
+		p.end_sample, p.texts, p.ann_class_id);
 
 	// We insert the annotation into the global annotation list in a way so that
 	// the annotation list is sorted by start sample and length. Otherwise, we'd
 	// have to sort the model, which is expensive
-	deque<const Annotation*>& all_annotations =
-		ds->segments_[ds->current_segment_id_].all_annotations;
+	deque<const Annotation*>& all_annotations = p.segment->all_annotations;
 
 	if (all_annotations.empty()) {
 		all_annotations.emplace_back(ann);
 	} else {
-		const uint64_t new_ann_len = (pdata->end_sample - pdata->start_sample);
-		bool ann_has_earlier_start = (pdata->start_sample < all_annotations.back()->start_sample());
+		const uint64_t new_ann_len = (p.end_sample - p.start_sample);
+		bool ann_has_earlier_start = (p.start_sample < all_annotations.back()->start_sample());
 		bool ann_is_longer = (new_ann_len >
 			(all_annotations.back()->end_sample() - all_annotations.back()->start_sample()));
 
@@ -1721,8 +1776,8 @@ void DecodeSignal::annotation_callback(srd_proto_data *pdata, void *decode_signa
 
 			do {
 				it--;
-				ann_has_earlier_start = (pdata->start_sample < (*it)->start_sample());
-				ann_has_same_start = (pdata->start_sample == (*it)->start_sample());
+				ann_has_earlier_start = (p.start_sample < (*it)->start_sample());
+				ann_has_same_start = (p.start_sample == (*it)->start_sample());
 				ann_is_longer = (new_ann_len > (*it)->length());
 			} while ((ann_has_earlier_start || (ann_has_same_start && ann_is_longer)) && (it != all_annotations.begin()));
 

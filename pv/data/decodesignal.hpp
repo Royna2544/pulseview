@@ -43,6 +43,7 @@ using std::deque;
 using std::map;
 using std::mutex;
 using std::recursive_mutex;
+using std::unique_lock;
 using std::vector;
 using std::shared_ptr;
 
@@ -99,6 +100,7 @@ private:
 	static const double DecodeMargin;
 	static const double DecodeThreshold;
 	static const int64_t DecodeChunkLength;
+	static const size_t AnnotationFlushBatch;
 
 public:
 	DecodeSignal(pv::Session &session);
@@ -236,6 +238,24 @@ private:
 	void create_decode_segment();
 
 	static void annotation_callback(srd_proto_data *pdata, void *decode_signal);
+
+	/// An annotation received from a decoder, not yet visible to readers.
+	struct PendingAnnotation {
+		DecodeSegment* segment;
+		RowData* row_data;
+		uint64_t start_sample, end_sample;
+		const vector<QString>* texts;
+		uint32_t ann_class_id;
+	};
+
+	/// Adds the annotations received since the last call, taking
+	/// output_mutex_ once per AnnotationFlushBatch annotations.
+	void flush_pending_annotations();
+	void insert_annotation(const PendingAnnotation& p);
+
+	/// Locks output_mutex_ for a GUI-side reader. A flush in progress gives
+	/// way to it between batches instead of re-taking the lock first.
+	unique_lock<mutex> lock_output_for_reading() const;
 	static void binary_callback(srd_proto_data *pdata, void *decode_signal);
 	static void logic_output_callback(srd_proto_data *pdata, void *decode_signal);
 
@@ -291,6 +311,12 @@ private:
 	uint64_t decode_input_gen_, logic_mux_gen_;
 
 	atomic<bool> decode_paused_;
+
+	/// Only used by the decode thread
+	vector<PendingAnnotation> pending_annotations_;
+
+	/// Number of readers waiting in lock_output_for_reading()
+	mutable atomic<int> output_readers_waiting_;
 
 	map<const srd_decoder*, shared_ptr<Logic>> output_logic_;
 	map<const srd_decoder*, vector<uint8_t>> output_logic_muxed_data_;
