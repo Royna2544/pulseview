@@ -502,8 +502,12 @@ static shared_ptr<QSettings> snapshot_settings(QSettings &settings)
 	return copy;
 }
 
-void Session::restore_settings(QSettings &settings)
+void Session::restore_settings(QSettings &settings,
+	function<void (bool)> on_done)
 {
+	if (!on_done)
+		on_done = [](bool) {};
+
 	shared_ptr<devices::Device> device;
 
 	const QString device_type = settings.value("device_type").toString();
@@ -537,10 +541,12 @@ void Session::restore_settings(QSettings &settings)
 
 		if (device) {
 			shared_ptr<QSettings> setup = snapshot_settings(settings);
-			set_device(device, [this, setup](bool ok) {
+			set_device(device, [this, setup, on_done](bool ok) {
 				if (ok && setup)
 					restore_setup(*setup);
+				on_done(ok);
 			});
+			return;
 		}
 	}
 
@@ -566,9 +572,12 @@ void Session::restore_settings(QSettings &settings)
 
 		if (device) {
 			shared_ptr<QSettings> setup = snapshot_settings(settings);
-			set_device(device, [this, setup, device, device_type, filename](bool ok) {
-				if (!ok)
+			set_device(device, [this, setup, device, device_type, filename,
+					on_done](bool ok) {
+				if (!ok) {
+					on_done(false);
 					return;
+				}
 
 				if (setup)
 					restore_setup(*setup);
@@ -587,9 +596,15 @@ void Session::restore_settings(QSettings &settings)
 
 					set_name(QFileInfo(filename).fileName());
 				}
+
+				// Report completion once the file has been loaded
+				when_idle([on_done]() { on_done(true); });
 			});
+			return;
 		}
 	}
+
+	on_done(false);
 }
 
 void Session::select_device(shared_ptr<devices::Device> device)

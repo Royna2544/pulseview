@@ -23,6 +23,7 @@
 #include <list>
 #include <map>
 #include <memory>
+#include <utility>
 
 #include <QMainWindow>
 #include <QShortcut>
@@ -34,11 +35,13 @@
 
 using std::list;
 using std::map;
+using std::pair;
 using std::shared_ptr;
 using std::string;
 
 struct srd_decoder;
 
+class QProgressDialog;
 class QVBoxLayout;
 
 namespace pv {
@@ -107,6 +110,9 @@ private:
 	void save_ui_settings();
 	void restore_ui_settings();
 
+	void on_session_restored(Session *session);
+	void update_restore_progress();
+
 	shared_ptr<Session> get_tab_session(int index) const;
 
 	void closeEvent(QCloseEvent *event);
@@ -155,6 +161,12 @@ private:
 	DeviceManager &device_manager_;
 
 	list< shared_ptr<Session> > sessions_;
+
+	// Sessions whose restore has not finished yet, with a description and
+	// the index of their saved settings group
+	map<Session*, pair<QString, int>> restore_pending_;
+	int restore_total_ = 0;
+	QProgressDialog *restore_progress_ = nullptr;
 	shared_ptr<Session> last_focused_session_;
 
 	map< QDockWidget*, shared_ptr<views::ViewBase> > view_docks_;

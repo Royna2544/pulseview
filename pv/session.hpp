@@ -171,7 +171,15 @@ public:
 	void save_setup(QSettings &settings) const;
 	void save_settings(QSettings &settings) const;
 	void restore_setup(QSettings &settings);
-	void restore_settings(QSettings &settings);
+
+	/**
+	 * Restores the device, setup and (for files) the data of a saved
+	 * session. Opening and loading run asynchronously; on_done is called on
+	 * the GUI thread once the session is idle again, with false if the
+	 * device could not be found or opened.
+	 */
+	void restore_settings(QSettings &settings,
+		function<void (bool)> on_done = nullptr);
 
 	/**
 	 * Attempts to set device instance, may fall back to demo if needed

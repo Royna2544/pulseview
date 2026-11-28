@@ -285,6 +285,10 @@ QWidget *Settings::get_general_settings_form(QWidget *parent) const
 		SLOT(on_general_start_all_sessions_changed(int)));
 	general_layout->addRow(tr("Start acquisition for all open sessions when clicking 'Run'"), cb);
 
+	cb = create_checkbox(GlobalSettings::Key_General_RestoreSessions,
+		SLOT(on_general_restore_sessions_changed(int)));
+	general_layout->addRow(tr("&Restore previous sessions on startup"), cb);
+
 
 	return form;
 }
@@ -701,6 +705,12 @@ void Settings::on_general_start_all_sessions_changed(int state)
 {
 	GlobalSettings settings;
 	settings.setValue(GlobalSettings::Key_General_StartAllSessions, state ? true : false);
+}
+
+void Settings::on_general_restore_sessions_changed(int state)
+{
+	GlobalSettings settings;
+	settings.setValue(GlobalSettings::Key_General_RestoreSessions, state ? true : false);
 }
 
 void Settings::on_view_zoomToFitDuringAcq_changed(int state)

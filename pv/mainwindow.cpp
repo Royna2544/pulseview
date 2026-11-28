@@ -26,14 +26,18 @@
 #include <cstdarg>
 #include <cstdint>
 #include <iterator>
+#include <utility>
+#include <vector>
 
 #include <QAction>
 #include <QApplication>
 #include <QCloseEvent>
 #include <QDebug>
 #include <QDockWidget>
+#include <QFileInfo>
 #include <QHBoxLayout>
 #include <QMessageBox>
+#include <QProgressDialog>
 #include <QSettings>
 #include <QShortcut>
 #include <QWidget>
@@ -60,8 +64,11 @@
 
 using std::dynamic_pointer_cast;
 using std::make_shared;
+using std::make_pair;
+using std::pair;
 using std::shared_ptr;
 using std::string;
+using std::vector;
 
 namespace pv {
 
@@ -378,6 +385,9 @@ void MainWindow::remove_session(shared_ptr<Session> session)
 	session->stop_capture();
 	QApplication::processEvents();
 
+	// A session removed while it is being restored never reports back
+	on_session_restored(session.get());
+
 	for (const shared_ptr<views::ViewBase>& view : session->views())
 		remove_view(view);
 
@@ -452,7 +462,26 @@ void MainWindow::save_sessions()
 	QSettings settings;
 	int id = 0;
 
+	// Sessions still being restored have no device yet; keep what was saved
+	// for them. Read all of it first as the groups are rewritten below.
+	map< Session*, vector< pair<QString, QVariant> > > pending;
+	for (const auto& entry : restore_pending_) {
+		settings.beginGroup("Session" + QString::number(entry.second.second));
+		for (const QString& key : settings.allKeys())
+			pending[entry.first].emplace_back(key, settings.value(key));
+		settings.endGroup();
+	}
+
 	for (shared_ptr<Session>& session : sessions_) {
+		if (pending.count(session.get())) {
+			settings.beginGroup("Session" + QString::number(id++));
+			settings.remove("");
+			for (const auto& kv : pending.at(session.get()))
+				settings.setValue(kv.first, kv.second);
+			settings.endGroup();
+			continue;
+		}
+
 		// Ignore sessions using the demo device or no device at all
 		if (session->device()) {
 			shared_ptr<devices::HardwareDevice> device =
@@ -475,17 +504,98 @@ void MainWindow::save_sessions()
 
 void MainWindow::restore_sessions()
 {
+	GlobalSettings global_settings;
+	if (!global_settings.value(GlobalSettings::Key_General_RestoreSessions).toBool())
+		return;
+
 	QSettings settings;
-	int i, session_count;
+	const int session_count = settings.value("sessions", 0).toInt();
+	if (session_count <= 0)
+		return;
 
-	session_count = settings.value("sessions", 0).toInt();
+	// All sessions are created first so that they exist before
+	// add_default_session() is called; opening devices and loading files
+	// then runs in the background, each session on its own device thread
+	vector< pair<shared_ptr<Session>, QString> > restores;
+	for (int i = 0; i < session_count; i++) {
+		settings.beginGroup("Session" + QString::number(i) + "/device");
+		QString desc = settings.value("filename").toString();
+		if (!desc.isEmpty())
+			desc = QFileInfo(desc).fileName();
+		else
+			desc = (settings.value("vendor").toString() + " " +
+				settings.value("model").toString()).trimmed();
+		settings.endGroup();
+		if (desc.isEmpty())
+			desc = tr("Session %1").arg(i + 1);
 
-	for (i = 0; i < session_count; i++) {
-		settings.beginGroup("Session" + QString::number(i));
 		shared_ptr<Session> session = add_session();
-		session->restore_settings(settings);
+		restore_pending_[session.get()] = make_pair(desc, i);
+		restores.emplace_back(session, desc);
+	}
+	restore_total_ += session_count;
+
+	if (!restore_progress_) {
+		restore_progress_ = new QProgressDialog(this);
+		restore_progress_->setWindowTitle(tr("Restoring Sessions"));
+		restore_progress_->setCancelButtonText(tr("Skip"));
+		restore_progress_->setAutoClose(false);
+		restore_progress_->setAutoReset(false);
+		// Only show up when restoring takes a noticeable amount of time
+		restore_progress_->setMinimumDuration(500);
+
+		connect(restore_progress_, &QProgressDialog::canceled, this, [this]() {
+			// Stop file loads; device opens cannot be interrupted and
+			// finish in the background
+			for (const shared_ptr<Session>& s : sessions_)
+				if (restore_pending_.count(s.get()))
+					s->stop_capture();
+			restore_progress_->deleteLater();
+			restore_progress_ = nullptr;
+		});
+	}
+	update_restore_progress();
+
+	for (int i = 0; i < session_count; i++) {
+		Session *session = restores[i].first.get();
+		settings.beginGroup("Session" + QString::number(i));
+		session->restore_settings(settings, [this, session](bool) {
+			on_session_restored(session); });
 		settings.endGroup();
 	}
+}
+
+void MainWindow::on_session_restored(Session *session)
+{
+	if (restore_pending_.erase(session) == 0)
+		return;
+
+	update_restore_progress();
+}
+
+void MainWindow::update_restore_progress()
+{
+	if (restore_pending_.empty()) {
+		restore_total_ = 0;
+		if (restore_progress_) {
+			restore_progress_->deleteLater();
+			restore_progress_ = nullptr;
+		}
+		return;
+	}
+
+	if (!restore_progress_)
+		return;
+
+	QStringList names;
+	for (const auto& entry : restore_pending_)
+		names << entry.second.first;
+	names.sort();
+
+	restore_progress_->setMaximum(restore_total_);
+	restore_progress_->setValue(restore_total_ - (int)restore_pending_.size());
+	restore_progress_->setLabelText(tr("Opening devices and loading files:\n%1")
+		.arg(names.join("\n")));
 }
 
 void MainWindow::setup_ui()

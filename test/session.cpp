@@ -24,6 +24,8 @@
 
 #include <QApplication>
 #include <QElapsedTimer>
+#include <QSettings>
+#include <QTemporaryFile>
 #include <QTimer>
 
 #ifdef ENABLE_DECODE
@@ -33,6 +35,7 @@
 #include <libsigrokcxx/libsigrokcxx.hpp>
 
 #include "pv/devicemanager.hpp"
+#include "pv/data/signalbase.hpp"
 #include "pv/devices/hardwaredevice.hpp"
 #include "pv/logging.hpp"
 #include "pv/session.hpp"
@@ -337,6 +340,57 @@ BOOST_AUTO_TEST_CASE(DriverErrorIsReported)
 	BOOST_TEST_MESSAGE("DriverErrorIsReported: " << reported);
 	BOOST_CHECK(reported.contains("16-bit samples"));
 	BOOST_CHECK(reported == session->last_error());
+}
+
+BOOST_AUTO_TEST_CASE(RestoreReportsCompletion)
+{
+	// What Session::save_settings() writes for a hardware device, plus one
+	// channel setting to check that the setup is applied after opening
+	QTemporaryFile file;
+	BOOST_REQUIRE(file.open());
+	QSettings settings(file.fileName(), QSettings::IniFormat);
+	settings.setValue("device_type", "hardware");
+	settings.beginGroup("device");
+	for (const auto& entry : device_manager->get_device_info(device))
+		settings.setValue(QString::fromStdString(entry.first),
+			QString::fromStdString(entry.second));
+	settings.endGroup();
+	const QString first_channel = QString::fromStdString(
+		device->device()->channels().front()->name());
+	settings.setValue(first_channel + "/name", "restored-name");
+
+	Session restored(*device_manager, "restored");
+	bool done = false, ok = false;
+	watch.reset();
+	restored.restore_settings(settings, [&](bool r) { done = true; ok = r; });
+
+	// Opening runs on the device thread
+	BOOST_CHECK(!done);
+	BOOST_REQUIRE(watch.wait_for([&]() { return done; }, 10000));
+	BOOST_CHECK(ok);
+	BOOST_CHECK(restored.device() == device);
+	bool renamed = false;
+	for (const auto& base : restored.signalbases())
+		if (base->internal_name() == first_channel)
+			renamed = (base->name() == "restored-name");
+	BOOST_CHECK(renamed);
+	BOOST_TEST_MESSAGE("RestoreReportsCompletion: max GUI stall " << watch.max_gap_ms() << " ms");
+}
+
+BOOST_AUTO_TEST_CASE(RestoreMissingDeviceReportsFailure)
+{
+	QTemporaryFile file;
+	BOOST_REQUIRE(file.open());
+	QSettings settings(file.fileName(), QSettings::IniFormat);
+	settings.setValue("device_type", "hardware");
+	settings.setValue("device/model", "no-such-model");
+
+	Session restored(*device_manager, "restored");
+	bool done = false, ok = true;
+	restored.restore_settings(settings, [&](bool r) { done = true; ok = r; });
+	BOOST_CHECK(done);
+	BOOST_CHECK(!ok);
+	BOOST_CHECK(!restored.device());
 }
 
 BOOST_AUTO_TEST_SUITE_END()
