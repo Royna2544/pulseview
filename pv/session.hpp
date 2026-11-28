@@ -47,6 +47,7 @@
 #include <libsigrokflow/libsigrokflow.hpp>
 #endif
 
+#include "devicethread.hpp"
 #include "metadata_obj.hpp"
 #include "util.hpp"
 #include "views/viewbase.hpp"
@@ -58,6 +59,7 @@ using std::mutex;
 using std::recursive_mutex;
 using std::shared_ptr;
 using std::string;
+using std::unique_ptr;
 using std::unordered_set;
 
 #ifdef ENABLE_FLOW
@@ -120,10 +122,19 @@ class Session : public QObject
 
 public:
 	enum capture_state {
-		Stopped,
-		AwaitingTrigger,
-		Running
+		Stopped,          ///< Idle, the last acquisition (if any) ended normally
+		Starting,         ///< Acquisition requested, device is being started
+		AwaitingTrigger,  ///< Device is running and waiting for the trigger
+		Running,          ///< Device is running and delivering data
+		Stopping,         ///< Stop requested, waiting for the device to stop
+		Failed            ///< Idle, the last acquisition ended with an error
 	};
+
+	/// Whether no acquisition is active in the given state.
+	static bool is_idle(int state);
+
+	/// Whether the device is acquiring (waiting for a trigger or running).
+	static bool is_acquiring(int state);
 
 	static shared_ptr<sigrok::Context> sr_context;
 
@@ -169,10 +180,21 @@ public:
 
 	/**
 	 * Sets device instance that will be used in the next capture session.
+	 *
+	 * The device is opened asynchronously. When a capture is active it is
+	 * stopped first. on_ready is called on the GUI thread once the device
+	 * is open and its signals exist (true), or opening failed (false).
 	 */
-	void set_device(shared_ptr<devices::Device> device);
+	void set_device(shared_ptr<devices::Device> device,
+		function<void (bool)> on_ready = nullptr);
 	void set_default_device();
 	bool using_file_device() const;
+
+	/// Whether a device is currently being opened.
+	bool device_opening() const;
+
+	/// The error the last failed acquisition or device open ended with.
+	QString last_error() const;
 
 	void load_init_file(const string &file_name, const string &format,
 		const string &setup_file_name);
@@ -217,6 +239,21 @@ public:
 
 private:
 	void set_capture_state(capture_state state);
+	bool change_capture_state(capture_state from, capture_state to);
+
+	/**
+	 * Runs fn on the GUI thread once no acquisition is active and no
+	 * device is being opened, immediately if that is the case already.
+	 */
+	void when_idle(function<void ()> fn);
+	void run_idle_actions();
+
+	void do_set_device(shared_ptr<devices::Device> device,
+		function<void (bool)> on_ready);
+	void on_device_opened(shared_ptr<devices::Device> device,
+		QString error, function<void (bool)> on_ready);
+	void on_acquisition_finished(QString error,
+		function<void (const QString)> error_handler);
 
 	void update_signals();
 
@@ -227,7 +264,8 @@ private:
 		vector<string> user_spec,
 		map<string, shared_ptr<Option>> fmt_opts);
 
-	void sample_thread_proc(function<void (const QString)> error_handler);
+	void acquisition_proc(shared_ptr<devices::Device> device,
+		function<void (const QString)> error_handler);
 
 	void free_unused_memory();
 
@@ -291,6 +329,12 @@ private:
 	mutable mutex sampling_mutex_; //!< Protects access to capture_state_
 	capture_state capture_state_;
 
+	/// Runs device open/close and acquisitions, see DeviceThread.
+	unique_ptr<DeviceThread> device_thread_;
+	bool device_opening_;
+	deque< function<void ()> > idle_actions_;
+	QString last_error_;
+
 	vector< shared_ptr<data::SignalBase> > signalbases_;
 	unordered_set< shared_ptr<data::SignalData> > all_signal_data_;
 	deque<data::SignalGroup*> signal_groups_;
@@ -307,8 +351,6 @@ private:
 		cur_analog_segments_;
 	int32_t highest_segment_id_;
 	vector<uint64_t> segment_sample_count_;
-
-	std::thread sampling_thread_;
 
 	bool out_of_memory_;
 	bool data_saved_;

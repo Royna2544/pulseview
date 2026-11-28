@@ -21,6 +21,7 @@
 set(pulseview_TEST_SOURCES
 	${PROJECT_SOURCE_DIR}/pv/application.cpp
 	${PROJECT_SOURCE_DIR}/pv/devicemanager.cpp
+	${PROJECT_SOURCE_DIR}/pv/devicethread.cpp
 	${PROJECT_SOURCE_DIR}/pv/globalsettings.cpp
 	${PROJECT_SOURCE_DIR}/pv/logging.cpp
 	${PROJECT_SOURCE_DIR}/pv/mainwindow.cpp
@@ -98,6 +99,7 @@ set(pulseview_TEST_SOURCES
 	data/analogsegment.cpp
 	data/logicsegment.cpp
 	data/segment.cpp
+	session.cpp
 	view/ruler.cpp
 	test.cpp
 	util.cpp

@@ -834,7 +834,7 @@ void View::zoom(double steps, int offset)
 void View::zoom_fit(bool gui_state)
 {
 	// Act as one-shot when stopped, toggle along with the GUI otherwise
-	if (session_.get_capture_state() == Session::Stopped) {
+	if (Session::is_idle(session_.get_capture_state())) {
 		always_zoom_to_fit_ = false;
 		always_zoom_to_fit_changed(false);
 	} else {
@@ -2023,7 +2023,7 @@ void View::capture_state_updated(int state)
 		set_current_segment(current_segment_);
 	}
 
-	if (state == Session::Stopped) {
+	if (Session::is_idle(state)) {
 		// After acquisition has stopped we need to re-calculate the ticks once
 		// as it's otherwise done when the user pans or zooms, which is too late
 		calculate_tick_spacing();

@@ -583,19 +583,49 @@ void MainWindow::update_acq_button(Session *session)
 {
 	int state;
 	QString run_caption;
+	bool opening = false;
 
 	if (session) {
 		state = session->get_capture_state();
 		run_caption = session->using_file_device() ? tr("Reload") : tr("Run");
+		opening = session->device_opening();
 	} else {
 		state = Session::Stopped;
 		run_caption = tr("Run");
 	}
 
-	const QIcon *icons[] = {&icon_grey_, &icon_red_, &icon_green_};
-	run_stop_button_->setIcon(*icons[state]);
-	run_stop_button_->setText((state == pv::Session::Stopped) ?
-		run_caption : tr("Stop"));
+	const QIcon *icon = &icon_grey_;
+	QString text = tr("Stop");
+	QString tool_tip;
+
+	switch (state) {
+	case Session::Stopped:
+		text = run_caption;
+		break;
+	case Session::Failed:
+		text = run_caption;
+		tool_tip = tr("Last acquisition failed:\n%1").arg(session->last_error());
+		break;
+	case Session::AwaitingTrigger:
+		icon = &icon_red_;
+		break;
+	case Session::Running:
+		icon = &icon_green_;
+		break;
+	case Session::Stopping:
+		text = tr("Stopping...");
+		break;
+	}
+
+	if (opening) {
+		text = tr("Opening...");
+		tool_tip = tr("Opening the device");
+	}
+
+	run_stop_button_->setIcon(*icon);
+	run_stop_button_->setText(text);
+	run_stop_button_->setToolTip(tool_tip);
+	run_stop_button_->setEnabled(!opening && (state != Session::Stopping));
 }
 
 void MainWindow::save_ui_settings()
@@ -689,8 +719,7 @@ void MainWindow::on_run_stop_clicked()
 		// Stop all acquisitions if there are any running ones, start all otherwise
 		bool any_running = any_of(hw_sessions.begin(), hw_sessions.end(),
 				[](const shared_ptr<Session> &s)
-				{ return (s->get_capture_state() == Session::AwaitingTrigger) ||
-						(s->get_capture_state() == Session::Running); });
+				{ return !Session::is_idle(s->get_capture_state()); });
 
 		for (shared_ptr<Session> s : hw_sessions)
 			if (any_running)
@@ -706,11 +735,15 @@ void MainWindow::on_run_stop_clicked()
 
 		switch (session->get_capture_state()) {
 		case Session::Stopped:
+		case Session::Failed:
 			session->start_capture([&](QString message) {Q_EMIT session_error_raised("Capture failed", message);});
 			break;
+		case Session::Starting:
 		case Session::AwaitingTrigger:
 		case Session::Running:
 			session->stop_capture();
+			break;
+		case Session::Stopping:
 			break;
 		}
 	}

@@ -27,8 +27,11 @@
 #include <QDebug>
 #include <QDir>
 #include <QFileInfo>
+#include <QMetaObject>
+#include <QTemporaryFile>
 
 #include "devicemanager.hpp"
+#include "logging.hpp"
 #include "mainwindow.hpp"
 #include "session.hpp"
 #include "util.hpp"
@@ -123,6 +126,8 @@ Session::Session(DeviceManager &device_manager, QString name) :
 	default_name_(name),
 	name_(name),
 	capture_state_(Stopped),
+	device_thread_(new DeviceThread()),
+	device_opening_(false),
 	cur_samplerate_(0),
 	data_saved_(true)
 {
@@ -133,9 +138,18 @@ Session::Session(DeviceManager &device_manager, QString name) :
 Session::~Session()
 {
 	shutting_down_ = true;
+	idle_actions_.clear();
 
-	// Stop and join to the thread
+	// Request the acquisition to end, have the device closed after it and
+	// wait for the device thread to finish both
 	stop_capture();
+
+	if (device_) {
+		shared_ptr<devices::Device> device = std::move(device_);
+		device_thread_->post([device]() { device->close(); });
+	}
+
+	device_thread_.reset();
 
 	for (SignalGroup* group : signal_groups_) {
 		group->clear();
@@ -466,6 +480,28 @@ void Session::restore_setup(QSettings &settings)
 	}
 }
 
+/**
+ * Copies the current group of settings, so that it can be applied once a
+ * device has been opened asynchronously.
+ */
+static shared_ptr<QSettings> snapshot_settings(QSettings &settings)
+{
+	shared_ptr<QTemporaryFile> file = make_shared<QTemporaryFile>();
+	if (!file->open())
+		return nullptr;
+
+	// The file must outlive the QSettings instance, which writes to it
+	// when destroyed
+	shared_ptr<QSettings> copy(
+		new QSettings(file->fileName(), QSettings::IniFormat),
+		[file](QSettings *s) { delete s; });
+
+	for (const QString &key : settings.allKeys())
+		copy->setValue(key, settings.value(key));
+
+	return copy;
+}
+
 void Session::restore_settings(QSettings &settings)
 {
 	shared_ptr<devices::Device> device;
@@ -497,13 +533,15 @@ void Session::restore_settings(QSettings &settings)
 		if (dev_info.count("model") > 0)
 			device = device_manager_.find_device_from_info(dev_info);
 
-		if (device)
-			set_device(device);
-
 		settings.endGroup();
 
-		if (device)
-			restore_setup(settings);
+		if (device) {
+			shared_ptr<QSettings> setup = snapshot_settings(settings);
+			set_device(device, [this, setup](bool ok) {
+				if (ok && setup)
+					restore_setup(*setup);
+			});
+		}
 	}
 
 	QString filename;
@@ -527,23 +565,29 @@ void Session::restore_settings(QSettings &settings)
 
 
 		if (device) {
-			set_device(device);
-			restore_setup(settings);
+			shared_ptr<QSettings> setup = snapshot_settings(settings);
+			set_device(device, [this, setup, device, device_type, filename](bool ok) {
+				if (!ok)
+					return;
 
-			start_capture([](QString infoMessage) {
-				// TODO Emulate noquote()
-				qDebug() << "Session error:" << infoMessage; });
+				if (setup)
+					restore_setup(*setup);
 
-			set_name(QString::fromStdString(
-				dynamic_pointer_cast<devices::File>(device)->display_name(device_manager_)));
+				start_capture([](QString infoMessage) {
+					// TODO Emulate noquote()
+					qDebug() << "Session error:" << infoMessage; });
 
-			if (!filename.isEmpty()) {
-				// Only set the save path if we load an srzip file
-				if (device_type == "sessionfile")
-					set_save_path(QFileInfo(filename).absolutePath());
+				set_name(QString::fromStdString(
+					dynamic_pointer_cast<devices::File>(device)->display_name(device_manager_)));
 
-				set_name(QFileInfo(filename).fileName());
-			}
+				if (!filename.isEmpty()) {
+					// Only set the save path if we load an srzip file
+					if (device_type == "sessionfile")
+						set_save_path(QFileInfo(filename).absolutePath());
+
+					set_name(QFileInfo(filename).fileName());
+				}
+			});
 		}
 	}
 }
@@ -560,15 +604,27 @@ void Session::select_device(shared_ptr<devices::Device> device)
 	}
 }
 
-void Session::set_device(shared_ptr<devices::Device> device)
+void Session::set_device(shared_ptr<devices::Device> device,
+	function<void (bool)> on_ready)
 {
 	assert(device);
 
 	// Ensure we are not capturing before setting the device
 	stop_capture();
 
-	if (device_)
-		device_->close();
+	when_idle([this, device, on_ready]() { do_set_device(device, on_ready); });
+}
+
+void Session::do_set_device(shared_ptr<devices::Device> device,
+	function<void (bool)> on_ready)
+{
+	assert(device);
+
+	if (device_) {
+		// Close the previous device on the device thread
+		shared_ptr<devices::Device> prev_device = std::move(device_);
+		device_thread_->post([prev_device]() { prev_device->close(); });
+	}
 
 	device_.reset();
 
@@ -607,28 +663,87 @@ void Session::set_device(shared_ptr<devices::Device> device)
 
 	signals_changed();
 
-	device_ = std::move(device);
+	device_opening_ = true;
+	device_changed();
 
-	try {
-		device_->open();
-	} catch (const QString &e) {
-		device_.reset();
-		MainWindow::show_session_error(tr("Failed to open device"), e);
-	} catch (const sigrok::Error &e) {
-		device_.reset();
-		MainWindow::show_session_error(tr("Failed to open device"), QString(e.what()));
-	}
+	device_thread_->post([this, device, on_ready]() {
+		QString error;
+		LogCapture log;
 
-	if (device_) {
-		device_->session()->add_datafeed_callback([=]
-			(shared_ptr<sigrok::Device> device, shared_ptr<Packet> packet) {
-				data_feed_in(device, packet);
-			});
+		try {
+			device->open();
+		} catch (const QString &e) {
+			error = e;
+		} catch (const sigrok::Error &e) {
+			error = QString::fromUtf8(e.what());
+		}
 
+		if (error.isEmpty())
+			device->session()->add_datafeed_callback([this]
+				(shared_ptr<sigrok::Device> sr_device, shared_ptr<Packet> packet) {
+					data_feed_in(sr_device, packet);
+				});
+		else if (!log.text().isEmpty())
+			error = log.text() + "\n\n" + error;
+
+		QMetaObject::invokeMethod(this, [this, device, error, on_ready]() {
+			on_device_opened(device, error, on_ready); }, Qt::QueuedConnection);
+	});
+}
+
+void Session::on_device_opened(shared_ptr<devices::Device> device,
+	QString error, function<void (bool)> on_ready)
+{
+	device_opening_ = false;
+
+	if (shutting_down_)
+		return;
+
+	if (error.isEmpty()) {
+		device_ = device;
 		update_signals();
+	} else {
+		last_error_ = error;
+		qWarning().noquote() << "Failed to open device:" << error;
 	}
 
 	device_changed();
+
+	if (!error.isEmpty())
+		MainWindow::show_session_error(tr("Failed to open device"), error);
+
+	if (on_ready)
+		on_ready(error.isEmpty());
+
+	run_idle_actions();
+}
+
+bool Session::device_opening() const
+{
+	return device_opening_;
+}
+
+QString Session::last_error() const
+{
+	return last_error_;
+}
+
+void Session::when_idle(function<void ()> fn)
+{
+	if (!device_opening_ && is_idle(get_capture_state()))
+		fn();
+	else
+		idle_actions_.push_back(std::move(fn));
+}
+
+void Session::run_idle_actions()
+{
+	while (!idle_actions_.empty() && !device_opening_ &&
+		is_idle(get_capture_state())) {
+		function<void ()> fn = std::move(idle_actions_.front());
+		idle_actions_.pop_front();
+		fn();
+	}
 }
 
 void Session::set_default_device()
@@ -745,28 +860,6 @@ void Session::load_file(QString file_name, QString setup_file_name,
 	// Assume "sigrok session file" upon lookup miss.
 	if (!format)
 		format = device_manager_.context()->input_format_match(file_name.toStdString());
-	try {
-		if (format)
-			set_device(shared_ptr<devices::Device>(
-				new devices::InputFile(
-					device_manager_.context(),
-					file_name.toStdString(),
-					format, options)));
-		else
-			set_device(shared_ptr<devices::Device>(
-				new devices::SessionFile(
-					device_manager_.context(),
-					file_name.toStdString())));
-	} catch (Error& e) {
-		MainWindow::show_session_error(tr("Failed to load %1").arg(file_name), e.what());
-		return;
-	}
-
-	if (!device_) {
-		MainWindow::show_session_error(errorMessage, "");
-		return;
-	}
-
 	// Use the input file with .pvs extension if no setup file was given
 	if (setup_file_name.isEmpty()) {
 		setup_file_name = file_name;
@@ -774,21 +867,53 @@ void Session::load_file(QString file_name, QString setup_file_name,
 		setup_file_name.append(".pvs");
 	}
 
-	if (QFileInfo::exists(setup_file_name) && QFileInfo(setup_file_name).isReadable()) {
-		QSettings settings_storage(setup_file_name, QSettings::IniFormat);
-		restore_setup(settings_storage);
+	auto on_ready = [this, file_name, setup_file_name, errorMessage](bool ok) {
+		if (!ok)
+			return;
+
+		if (QFileInfo::exists(setup_file_name) && QFileInfo(setup_file_name).isReadable()) {
+			QSettings settings_storage(setup_file_name, QSettings::IniFormat);
+			restore_setup(settings_storage);
+		}
+
+		main_bar_->update_device_list();
+
+		start_capture([this, errorMessage](QString infoMessage) {
+			Q_EMIT session_error_raised(errorMessage, infoMessage); });
+
+		// Only set save path if we loaded an srzip file
+		if (dynamic_pointer_cast<devices::SessionFile>(device_))
+			set_save_path(QFileInfo(file_name).absolutePath());
+
+		set_name(QFileInfo(file_name).fileName());
+	};
+
+	try {
+		if (format)
+			set_device(shared_ptr<devices::Device>(
+				new devices::InputFile(
+					device_manager_.context(),
+					file_name.toStdString(),
+					format, options)), on_ready);
+		else
+			set_device(shared_ptr<devices::Device>(
+				new devices::SessionFile(
+					device_manager_.context(),
+					file_name.toStdString())), on_ready);
+	} catch (Error& e) {
+		MainWindow::show_session_error(tr("Failed to load %1").arg(file_name), e.what());
+		return;
 	}
+}
 
-	main_bar_->update_device_list();
+bool Session::is_idle(int state)
+{
+	return (state == Stopped) || (state == Failed);
+}
 
-	start_capture([&, errorMessage](QString infoMessage) {
-		Q_EMIT session_error_raised(errorMessage, infoMessage); });
-
-	// Only set save path if we loaded an srzip file
-	if (dynamic_pointer_cast<devices::SessionFile>(device_))
-		set_save_path(QFileInfo(file_name).absolutePath());
-
-	set_name(QFileInfo(file_name).fileName());
+bool Session::is_acquiring(int state)
+{
+	return (state == AwaitingTrigger) || (state == Running);
 }
 
 Session::capture_state Session::get_capture_state() const
@@ -799,12 +924,17 @@ Session::capture_state Session::get_capture_state() const
 
 void Session::start_capture(function<void (const QString)> error_handler)
 {
+	if (device_opening_ || !is_idle(get_capture_state())) {
+		// Restart once the device is open or the running capture stopped
+		stop_capture();
+		when_idle([this, error_handler]() { start_capture(error_handler); });
+		return;
+	}
+
 	if (!device_) {
 		error_handler(tr("No active device set, can't start acquisition."));
 		return;
 	}
-
-	stop_capture();
 
 	// Check that at least one channel is enabled
 	const shared_ptr<sigrok::Device> sr_dev = device_->device();
@@ -836,19 +966,33 @@ void Session::start_capture(function<void (const QString)> error_handler)
 	}
 
 	acq_start_time_ = Glib::DateTime::create_now_local();
+	last_error_.clear();
 
 	// Begin the session
-	sampling_thread_ = std::thread(&Session::sample_thread_proc, this, error_handler);
+	set_capture_state(Starting);
+
+	shared_ptr<devices::Device> device = device_;
+	device_thread_->post([this, device, error_handler]() {
+		acquisition_proc(device, error_handler); });
 }
 
 void Session::stop_capture()
 {
-	if (get_capture_state() != Stopped)
-		device_->stop();
+	capture_state prev_state;
 
-	// Check that sampling stopped
-	if (sampling_thread_.joinable())
-		sampling_thread_.join();
+	{
+		lock_guard<mutex> lock(sampling_mutex_);
+		prev_state = capture_state_;
+		if ((prev_state != Starting) && !is_acquiring(prev_state))
+			return;
+		capture_state_ = Stopping;
+	}
+
+	capture_state_changed(Stopping);
+
+	// While starting, acquisition_proc() stops the device once it started
+	if (prev_state != Starting)
+		device_->stop();
 }
 
 void Session::register_view(shared_ptr<views::ViewBase> view)
@@ -1060,20 +1204,28 @@ MetadataObjManager* Session::metadata_obj_manager()
 
 void Session::set_capture_state(capture_state state)
 {
-	if (state == capture_state_)
-		return;
-
-	if (state == Running)
-		acq_time_.restart();
-	if (state == Stopped)
-		qDebug("Acquisition took %.2f s", acq_time_.elapsed() / 1000.);
-
 	{
 		lock_guard<mutex> lock(sampling_mutex_);
+		if (state == capture_state_)
+			return;
 		capture_state_ = state;
 	}
 
 	capture_state_changed(state);
+}
+
+bool Session::change_capture_state(capture_state from, capture_state to)
+{
+	{
+		lock_guard<mutex> lock(sampling_mutex_);
+		if (capture_state_ != from)
+			return false;
+		capture_state_ = to;
+	}
+
+	capture_state_changed(to);
+
+	return true;
 }
 
 void Session::update_signals()
@@ -1227,9 +1379,14 @@ shared_ptr<data::SignalBase> Session::signalbase_from_channel(
 	return shared_ptr<data::SignalBase>();
 }
 
-void Session::sample_thread_proc(function<void (const QString)> error_handler)
+void Session::acquisition_proc(shared_ptr<devices::Device> device,
+	function<void (const QString)> error_handler)
 {
+	assert(device);
 	assert(error_handler);
+
+	QString error;
+	LogCapture log;
 
 #ifdef ENABLE_FLOW
 	pipeline_ = Pipeline::create();
@@ -1260,11 +1417,8 @@ void Session::sample_thread_proc(function<void (const QString)> error_handler)
 	pipeline_->set_state(Gst::STATE_NULL);
 
 #else
-	if (!device_)
-		return;
-
 	try {
-		cur_samplerate_ = device_->read_config<uint64_t>(ConfigKey::SAMPLERATE);
+		cur_samplerate_ = device->read_config<uint64_t>(ConfigKey::SAMPLERATE);
 	} catch (Error& e) {
 		cur_samplerate_ = 0;
 	}
@@ -1281,29 +1435,33 @@ void Session::sample_thread_proc(function<void (const QString)> error_handler)
 	highest_segment_id_ = -1;
 	frame_began_ = false;
 
+	bool started = false;
 	try {
-		device_->start();
+		device->start();
+		started = true;
 	} catch (Error& e) {
-		error_handler(e.what());
-		return;
+		error = QString::fromUtf8(e.what());
 	}
 
-	set_capture_state(device_->session()->trigger() ?
-		AwaitingTrigger : Running);
+	if (started) {
+		acq_time_.restart();
 
-	try {
-		device_->run();
-	} catch (Error& e) {
-		error_handler(e.what());
-		set_capture_state(Stopped);
-		return;
-	} catch (QString& e) {
-		error_handler(e);
-		set_capture_state(Stopped);
-		return;
+		// If a stop was requested while starting, stop right away;
+		// run() then only processes the stop
+		if (!change_capture_state(Starting,
+			device->session()->trigger() ? AwaitingTrigger : Running))
+			device->stop();
+
+		try {
+			device->run();
+		} catch (Error& e) {
+			error = QString::fromUtf8(e.what());
+		} catch (QString& e) {
+			error = e;
+		}
+
+		qDebug("Acquisition took %.2f s", acq_time_.elapsed() / 1000.);
 	}
-
-	set_capture_state(Stopped);
 
 	// Confirm that SR_DF_END was received
 	if (cur_logic_segment_)
@@ -1313,6 +1471,22 @@ void Session::sample_thread_proc(function<void (const QString)> error_handler)
 	// Optimize memory usage
 	free_unused_memory();
 
+	if (out_of_memory_)
+		error = tr("Out of memory, acquisition stopped.");
+
+	// Drivers may end an acquisition on their own (e.g. after USB errors)
+	// without failing any call; the reason is only in their log output
+	if (!log.errors().isEmpty())
+		error = error.isEmpty() ? log.errors().join("\n") :
+			log.errors().join("\n") + "\n\n" + error;
+
+	QMetaObject::invokeMethod(this, [this, error, error_handler]() {
+		on_acquisition_finished(error, error_handler); }, Qt::QueuedConnection);
+}
+
+void Session::on_acquisition_finished(QString error,
+	function<void (const QString)> error_handler)
+{
 	// We now have unsaved data unless we just "captured" from a file
 	shared_ptr<devices::File> file_device =
 		dynamic_pointer_cast<devices::File>(device_);
@@ -1320,8 +1494,16 @@ void Session::sample_thread_proc(function<void (const QString)> error_handler)
 	if (!file_device)
 		data_saved_ = false;
 
-	if (out_of_memory_)
-		error_handler(tr("Out of memory, acquisition stopped."));
+	last_error_ = error;
+	set_capture_state(error.isEmpty() ? Stopped : Failed);
+
+	if (!error.isEmpty()) {
+		qWarning().noquote() << "Acquisition failed:" << error;
+		if (!shutting_down_)
+			error_handler(error);
+	}
+
+	run_idle_actions();
 }
 
 void Session::free_unused_memory()
@@ -1548,7 +1730,7 @@ void Session::feed_in_logic(shared_ptr<sigrok::Logic> logic)
 
 	if (!cur_logic_segment_) {
 		// This could be the first packet after a trigger
-		set_capture_state(Running);
+		change_capture_state(AwaitingTrigger, Running);
 
 		// Create a new data segment
 		cur_logic_segment_ = make_shared<data::LogicSegment>(
@@ -1637,7 +1819,7 @@ void Session::feed_in_analog(shared_ptr<sigrok::Analog> analog)
 
 	if (sweep_beginning) {
 		// This could be the first packet after a trigger
-		set_capture_state(Running);
+		change_capture_state(AwaitingTrigger, Running);
 	}
 
 	data_received();

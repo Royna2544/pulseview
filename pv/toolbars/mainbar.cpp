@@ -303,7 +303,8 @@ void MainBar::update_device_list()
 
 	copy(mgr.devices().begin(), mgr.devices().end(), back_inserter(devs));
 
-	if (std::find(devs.begin(), devs.end(), selected_device) == devs.end())
+	if (selected_device &&
+		(std::find(devs.begin(), devs.end(), selected_device) == devs.end()))
 		devs.push_back(selected_device);
 
 	device_selector_.set_device_list(devs, selected_device);
@@ -312,7 +313,8 @@ void MainBar::update_device_list()
 
 void MainBar::set_capture_state(pv::Session::capture_state state)
 {
-	bool ui_enabled = (state == pv::Session::Stopped) ? true : false;
+	const bool ui_enabled = pv::Session::is_idle(state) &&
+		!session_.device_opening();
 
 	device_selector_.setEnabled(ui_enabled);
 	configure_button_.setEnabled(ui_enabled);
@@ -784,6 +786,7 @@ void MainBar::on_device_changed()
 {
 	update_device_list();
 	update_device_config_widgets();
+	set_capture_state(session_.get_capture_state());
 }
 
 void MainBar::on_capture_state_changed(int state)

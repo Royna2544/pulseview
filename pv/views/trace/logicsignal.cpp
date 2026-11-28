@@ -556,7 +556,7 @@ void LogicSignal::populate_popup_form(QWidget *parent, QFormLayout *form)
 		}
 
 		// Only allow triggers to be changed when we're stopped
-		if (session_.get_capture_state() != Session::Stopped)
+		if (!Session::is_idle(session_.get_capture_state()))
 			for (QAction* action : trigger_bar_->findChildren<QAction*>())  // clazy:exclude=range-loop
 				action->setEnabled(false);
 

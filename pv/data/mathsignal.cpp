@@ -243,7 +243,7 @@ void MathSignal::update_completeness(uint32_t segment_id, uint64_t output_sample
 		}
 	} else {
 		// We're done when we generated as many samples as the stopped session is long
-		if ((session_.get_capture_state() != Session::Stopped) ||
+		if (!Session::is_idle(session_.get_capture_state()) ||
 			(output_sample_count < session_.get_segment_sample_count(segment_id)))
 			output_complete = false;
 	}
@@ -593,7 +593,7 @@ void MathSignal::on_capture_state_changed(int state)
 		begin_generation();
 
 	// Make sure we don't miss any input samples, just in case
-	if (state == Session::Stopped)
+	if (Session::is_idle(state))
 		gen_input_cond_.notify_one();
 }
 

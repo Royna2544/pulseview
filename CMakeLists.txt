@@ -332,6 +332,7 @@ set(pulseview_SOURCES
 	main.cpp
 	pv/application.cpp
 	pv/devicemanager.cpp
+	pv/devicethread.cpp
 	pv/globalsettings.cpp
 	pv/logging.cpp
 	pv/mainwindow.cpp
