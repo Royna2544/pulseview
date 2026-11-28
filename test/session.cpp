@@ -45,6 +45,7 @@
 #ifdef ENABLE_DECODE
 #include "pv/data/decodesignal.hpp"
 #include "pv/data/decode/row.hpp"
+#include "pv/views/trace/view.hpp"
 #endif
 
 using std::make_shared;
@@ -545,6 +546,64 @@ BOOST_AUTO_TEST_CASE(QueriesWhileDecoding)
 		<< max_query_ns / 1000 << " us, mean " << total_query_ns / std::max<int64_t>(queries, 1)
 		<< " ns, " << slow << " over 1 ms");
 	BOOST_CHECK(ds->get_error_message().isEmpty());
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+/*
+ * Paint cost of the trace view, to decide whether hardware-accelerated
+ * rendering is worth it. Reports only; the numbers depend on the host.
+ */
+BOOST_FIXTURE_TEST_SUITE(RenderTest, DecodeFixture)
+
+BOOST_AUTO_TEST_CASE(PaintCost)
+{
+	if (device->hardware_device()->driver()->name() != "demo")
+		return;
+
+	auto view = make_shared<pv::views::trace::View>(*session, true, nullptr);
+	session->register_view(view);
+	view->resize(1920, 1080);
+	view->show();
+
+	const char *env_n = getenv("PV_TEST_RENDER_SAMPLES");
+	const uint64_t n = (env_n && *env_n) ? strtoull(env_n, nullptr, 0) : 10000000;
+	capture_random(n);
+
+	auto measure = [&](const char *label) {
+		// Let pending layout and update events settle first
+		watch.wait_for([]() { return false; }, 200);
+		const int frames = 10;
+		qint64 total = 0, worst = 0;
+		for (int i = 0; i < frames; i++) {
+			QElapsedTimer t;
+			t.start();
+			view->grab();
+			const qint64 ns = t.nsecsElapsed();
+			total += ns;
+			worst = std::max(worst, ns);
+		}
+		BOOST_TEST_MESSAGE("PaintCost " << n << " samples, " << label << ": mean "
+			<< total / frames / 1000 << " us, max " << worst / 1000 << " us per 1920x1080 frame");
+	};
+
+	view->zoom_fit(false);
+	measure("logic+analog, zoom fit");
+	view->zoom(20);
+	measure("logic+analog, zoomed in");
+
+	shared_ptr<pv::data::DecodeSignal> ds = add_spi_decoder();
+	ds->begin_decode();
+	BOOST_REQUIRE(watch.wait_for([&]() { return decode_done(ds, n); }, 300000));
+
+	view->zoom_fit(false);
+	measure("logic+analog+SPI, zoom fit");
+	view->zoom(20);
+	measure("logic+analog+SPI, zoomed in");
+
+	view->hide();
+	session->deregister_view(view);
+	view.reset();
 }
 
 BOOST_AUTO_TEST_SUITE_END()
