@@ -62,9 +62,10 @@ public:
 	uint64_t get_annotation_count() const;
 
 	/**
-	 * Extracts annotations between the given sample range into a vector.
-	 * Note: The annotations are unsorted and only annotations that fully
-	 * fit into the sample range are considered.
+	 * Appends the annotations that overlap the given sample range
+	 * (end_sample > start_sample and start_sample <= end_sample), sorted by
+	 * start sample. Only the annotations whose start lies in the range or
+	 * that belong to an index block reaching into it are visited.
 	 */
 	void get_annotation_subset(deque<const pv::data::decode::Annotation*> &dest,
 		uint64_t start_sample, uint64_t end_sample) const;
@@ -74,7 +75,20 @@ public:
 	const Annotation* emplace_annotation(srd_proto_data *pdata);
 
 private:
+	/// Updates the index for the annotations from position pos onwards.
+	void update_index(size_t pos);
+
+private:
+	/// Number of annotations covered by one entry of block_max_end_
+	static const size_t IndexBlockSize;
+
 	deque<Annotation> annotations_;
+
+	// block_max_end_[b] is the largest end sample of the annotations
+	// [0, (b + 1) * IndexBlockSize). It never decreases, so a binary search
+	// finds the first block that can contain an annotation ending after a
+	// given sample, while annotations_ itself is sorted by start sample.
+	vector<uint64_t> block_max_end_;
 	unordered_map<QString, vector<QString> > ann_texts_;  // unordered_map since pointers must not change
 	Row* row_;
 	uint64_t prev_ann_start_sample_;
