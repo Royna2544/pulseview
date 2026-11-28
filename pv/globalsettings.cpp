@@ -77,6 +77,7 @@ const QString GlobalSettings::Key_View_CursorShowSamples = "View_CursorShowSampl
 const QString GlobalSettings::Key_Dec_InitialStateConfigurable = "Dec_InitialStateConfigurable";
 const QString GlobalSettings::Key_Dec_ExportFormat = "Dec_ExportFormat";
 const QString GlobalSettings::Key_Dec_AlwaysShowAllRows = "Dec_AlwaysShowAllRows";
+const QString GlobalSettings::Key_Dec_RefreshRate = "Dec_RefreshRate";
 const QString GlobalSettings::Key_Log_BufferSize = "Log_BufferSize";
 const QString GlobalSettings::Key_Log_NotifyOfStacktrace = "Log_NotifyOfStacktrace";
 
@@ -163,6 +164,10 @@ void GlobalSettings::set_defaults_where_needed()
 
 	if (!contains(Key_View_SnapDistance))
 		setValue(Key_View_SnapDistance, 15);
+
+	// Repaint decoder traces once per second while decoding by default
+	if (!contains(Key_Dec_RefreshRate))
+		setValue(Key_Dec_RefreshRate, 1);
 
 	if (!contains(Key_View_CursorShowInterval))
 		setValue(Key_View_CursorShowInterval, true);

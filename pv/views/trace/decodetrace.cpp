@@ -91,7 +91,8 @@ const double DecodeTrace::EndCapWidth = 5;
 const int DecodeTrace::RowTitleMargin = 7;
 const int DecodeTrace::DrawPadding = 100;
 
-const int DecodeTrace::MaxTraceUpdateRate = 1; // No more than 1 Hz
+const int DecodeTrace::MaxTraceUpdateRate = 50; // Upper limit of Key_Dec_RefreshRate
+const int DecodeTrace::MinTraceUpdateInterval = 1000 / MaxTraceUpdateRate;
 const int DecodeTrace::AnimationDurationInTicks = 7;
 const int DecodeTrace::HiddenRowHideDelay = 1000; // 1 second
 
@@ -209,7 +210,7 @@ DecodeTrace::DecodeTrace(pv::Session &session,
 	connect(&delayed_trace_updater_, SIGNAL(timeout()),
 		this, SLOT(on_delayed_trace_update()));
 	delayed_trace_updater_.setSingleShot(true);
-	delayed_trace_updater_.setInterval(1000 / MaxTraceUpdateRate);
+	set_refresh_rate(GlobalSettings().value(GlobalSettings::Key_Dec_RefreshRate));
 
 	connect(&animation_timer_, SIGNAL(timeout()),
 		this, SLOT(on_animation_timer()));
@@ -1507,6 +1508,17 @@ void DecodeTrace::on_setting_changed(const QString &key, const QVariant &value)
 
 	if (key == GlobalSettings::Key_Dec_AlwaysShowAllRows)
 		always_show_all_rows_ = value.toBool();
+
+	if (key == GlobalSettings::Key_Dec_RefreshRate)
+		set_refresh_rate(value);
+}
+
+void DecodeTrace::set_refresh_rate(const QVariant &hz)
+{
+	// Repaints for new annotations happen at most this often while decoding
+	const int rate = hz.toInt();
+	delayed_trace_updater_.setInterval((rate > 0) ?
+		std::max(1000 / rate, MinTraceUpdateInterval) : 1000);
 }
 
 void DecodeTrace::on_color_changed(const QColor &color)

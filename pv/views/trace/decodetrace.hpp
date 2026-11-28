@@ -132,6 +132,7 @@ private:
 	static const int DrawPadding;
 
 	static const int MaxTraceUpdateRate;
+	static const int MinTraceUpdateInterval;
 	static const int AnimationDurationInTicks;
 	static const int HiddenRowHideDelay;
 
@@ -252,6 +253,9 @@ private:
 	void set_row_collapsed(DecodeTraceRow* r);
 
 	void update_expanded_rows();
+
+	/// Sets how often new annotations repaint the trace, in Hz.
+	void set_refresh_rate(const QVariant &hz);
 
 private Q_SLOTS:
 	void on_setting_changed(const QString &key, const QVariant &value);

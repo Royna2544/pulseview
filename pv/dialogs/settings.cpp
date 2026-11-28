@@ -430,6 +430,15 @@ QWidget *Settings::get_decoder_settings_form(QWidget *parent)
 		SLOT(on_dec_alwaysshowallrows_changed(int)));
 	decoder_layout->addRow(tr("Always show all &rows, even if no annotation is visible"), cb);
 
+	QSpinBox *refresh_rate_sb = new QSpinBox();
+	refresh_rate_sb->setRange(1, 50);
+	refresh_rate_sb->setSuffix(tr(" Hz"));
+	refresh_rate_sb->setValue(
+		settings.value(GlobalSettings::Key_Dec_RefreshRate).toInt());
+	connect(refresh_rate_sb, SIGNAL(valueChanged(int)), this,
+		SLOT(on_dec_refreshRate_changed(int)));
+	decoder_layout->addRow(tr("Re&fresh decoder traces while decoding at most"), refresh_rate_sb);
+
 	// Annotation export settings
 	ann_export_format_ = new QLineEdit();
 	ann_export_format_->setText(
@@ -826,6 +835,12 @@ void Settings::on_dec_exportFormat_changed(const QString &text)
 {
 	GlobalSettings settings;
 	settings.setValue(GlobalSettings::Key_Dec_ExportFormat, text);
+}
+
+void Settings::on_dec_refreshRate_changed(int value)
+{
+	GlobalSettings settings;
+	settings.setValue(GlobalSettings::Key_Dec_RefreshRate, value);
 }
 
 void Settings::on_dec_alwaysshowallrows_changed(int state)
