@@ -36,6 +36,8 @@
 
 #include <libsigrokcxx/libsigrokcxx.hpp>
 
+#include <pv/notifier.hpp>
+
 #include "segment.hpp"
 
 using std::atomic;
@@ -415,8 +417,7 @@ protected:
 
 	std::thread conversion_thread_;
 	atomic<bool> conversion_interrupt_;
-	mutex conversion_input_mutex_;
-	condition_variable conversion_input_cond_;
+	Notifier conversion_input_;
 	QTimer delayed_conversion_starter_;
 
 	QString internal_name_, name_;

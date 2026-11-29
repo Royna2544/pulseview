@@ -256,7 +256,7 @@ void MathSignal::reset_generation()
 {
 	if (gen_thread_.joinable()) {
 		gen_interrupt_ = true;
-		gen_input_cond_.notify_one();
+		gen_input_.notify();
 		gen_thread_.join();
 	}
 
@@ -429,6 +429,8 @@ uint64_t MathSignal::generate_samples(uint32_t segment_id, const uint64_t start_
 
 void MathSignal::generation_proc()
 {
+	uint64_t seen = 0;
+
 	// Don't do anything until we have a valid sample rate
 	do {
 		if (use_custom_sample_rate_)
@@ -436,10 +438,8 @@ void MathSignal::generation_proc()
 		else
 			data_->set_samplerate(session_.get_samplerate());
 
-		if (data_->get_samplerate() == 1) {
-			unique_lock<mutex> gen_input_lock(input_mutex_);
-			gen_input_cond_.wait(gen_input_lock);
-		}
+		if ((data_->get_samplerate() == 1) && !gen_interrupt_)
+			gen_input_.wait(seen);
 	} while ((!gen_interrupt_) && (data_->get_samplerate() == 1));
 
 	if (gen_interrupt_)
@@ -491,8 +491,7 @@ void MathSignal::generation_proc()
 
 		if (!gen_interrupt_ && (samples_to_process == 0)) {
 			// Wait for more input
-			unique_lock<mutex> gen_input_lock(input_mutex_);
-			gen_input_cond_.wait(gen_input_lock);
+			gen_input_.wait(seen);
 		}
 	} while (!gen_interrupt_);
 }
@@ -594,12 +593,12 @@ void MathSignal::on_capture_state_changed(int state)
 
 	// Make sure we don't miss any input samples, just in case
 	if (Session::is_idle(state))
-		gen_input_cond_.notify_one();
+		gen_input_.notify();
 }
 
 void MathSignal::on_data_received()
 {
-	gen_input_cond_.notify_one();
+	gen_input_.notify();
 }
 
 void MathSignal::on_enabled_changed()

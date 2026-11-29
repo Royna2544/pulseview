@@ -663,7 +663,7 @@ void SignalBase::convert_single_segment_range(shared_ptr<AnalogSegment> asegment
 			const double threshold = get_conversion_thresholds()[0];
 
 			// Convert as many sample blocks as we can
-			while ((end_sample - i) > ConversionBlockSize) {
+			while (!conversion_interrupt_ && ((end_sample - i) > ConversionBlockSize)) {
 				asegment->get_samples(i, i + ConversionBlockSize, asamples);
 
 				shared_ptr<sigrok::Logic> logic =
@@ -675,16 +675,18 @@ void SignalBase::convert_single_segment_range(shared_ptr<AnalogSegment> asegment
 			}
 
 			// Re-create sigrok::Analog and convert remaining samples
-			packet = Session::sr_context->create_analog_packet(channels,
-				asamples, end_sample - i, mq, unit, mq_flags);
+			if (!conversion_interrupt_) {
+				packet = Session::sr_context->create_analog_packet(channels,
+					asamples, end_sample - i, mq, unit, mq_flags);
 
-			analog = dynamic_pointer_cast<sigrok::Analog>(packet->payload());
+				analog = dynamic_pointer_cast<sigrok::Analog>(packet->payload());
 
-			asegment->get_samples(i, end_sample, asamples);
-			shared_ptr<sigrok::Logic> logic =
-				analog->get_logic_via_threshold(threshold, lsamples);
-			lsegment->append_payload(logic->data_pointer(), logic->data_length());
-			samples_added(lsegment->segment_id(), i, end_sample);
+				asegment->get_samples(i, end_sample, asamples);
+				shared_ptr<sigrok::Logic> logic =
+					analog->get_logic_via_threshold(threshold, lsamples);
+				lsegment->append_payload(logic->data_pointer(), logic->data_length());
+				samples_added(lsegment->segment_id(), i, end_sample);
+			}
 		}
 
 		if (conversion_type_ == A2LConversionBySchmittTrigger) {
@@ -695,7 +697,7 @@ void SignalBase::convert_single_segment_range(shared_ptr<AnalogSegment> asegment
 			uint8_t state = 0;  // TODO Use value of logic sample n-1 instead of 0
 
 			// Convert as many sample blocks as we can
-			while ((end_sample - i) > ConversionBlockSize) {
+			while (!conversion_interrupt_ && ((end_sample - i) > ConversionBlockSize)) {
 				asegment->get_samples(i, i + ConversionBlockSize, asamples);
 
 				shared_ptr<sigrok::Logic> logic =
@@ -709,17 +711,19 @@ void SignalBase::convert_single_segment_range(shared_ptr<AnalogSegment> asegment
 			}
 
 			// Re-create sigrok::Analog and convert remaining samples
-			packet = Session::sr_context->create_analog_packet(channels,
-				asamples, end_sample - i, mq, unit, mq_flags);
+			if (!conversion_interrupt_) {
+				packet = Session::sr_context->create_analog_packet(channels,
+					asamples, end_sample - i, mq, unit, mq_flags);
 
-			analog = dynamic_pointer_cast<sigrok::Analog>(packet->payload());
+				analog = dynamic_pointer_cast<sigrok::Analog>(packet->payload());
 
-			asegment->get_samples(i, end_sample, asamples);
-			shared_ptr<sigrok::Logic> logic =
-				analog->get_logic_via_schmitt_trigger(lo_thr, hi_thr,
-					&state, lsamples);
-			lsegment->append_payload(logic->data_pointer(), logic->data_length());
-			samples_added(lsegment->segment_id(), i, end_sample);
+				asegment->get_samples(i, end_sample, asamples);
+				shared_ptr<sigrok::Logic> logic =
+					analog->get_logic_via_schmitt_trigger(lo_thr, hi_thr,
+						&state, lsamples);
+				lsegment->append_payload(logic->data_pointer(), logic->data_length());
+				samples_added(lsegment->segment_id(), i, end_sample);
+			}
 		}
 
 		// If acquisition is ongoing, start-/endsample may have changed
@@ -772,13 +776,13 @@ void SignalBase::conversion_thread_proc()
 {
 	shared_ptr<Analog> analog_data;
 
+	uint64_t seen = 0;
+
 	if (conversion_is_a2l()) {
 		analog_data = dynamic_pointer_cast<Analog>(data_);
 
-		if (analog_data->analog_segments().size() == 0) {
-			unique_lock<mutex> input_lock(conversion_input_mutex_);
-			conversion_input_cond_.wait(input_lock);
-		}
+		while ((analog_data->analog_segments().size() == 0) && !conversion_interrupt_)
+			conversion_input_.wait(seen);
 
 	} else
 		// Currently, we only handle A2L conversions
@@ -836,10 +840,8 @@ void SignalBase::conversion_thread_proc()
 			lsegment = logic_data->logic_segments().back();
 		} else {
 			// No more samples/segments to process, wait for data or interrupt
-			if (!conversion_interrupt_) {
-				unique_lock<mutex> input_lock(conversion_input_mutex_);
-				conversion_input_cond_.wait(input_lock);
-			}
+			if (!conversion_interrupt_)
+				conversion_input_.wait(seen);
 		}
 	} while (!conversion_interrupt_);
 
@@ -877,7 +879,7 @@ void SignalBase::stop_conversion()
 {
 	// Stop conversion so we can restart it from the beginning
 	conversion_interrupt_ = true;
-	conversion_input_cond_.notify_one();
+	conversion_input_.notify();
 	if (conversion_thread_.joinable())
 		conversion_thread_.join();
 }
@@ -896,7 +898,7 @@ void SignalBase::on_samples_added(SharedPtrToSegment segment, uint64_t start_sam
 	if (conversion_type_ != NoConversion) {
 		if (conversion_thread_.joinable()) {
 			// Notify the conversion thread since it's running
-			conversion_input_cond_.notify_one();
+			conversion_input_.notify();
 		} else {
 			// Start the conversion thread unless the delay timer is running
 			if (!delayed_conversion_starter_.isActive())
@@ -912,7 +914,7 @@ void SignalBase::on_input_segment_completed()
 	if (conversion_type_ != NoConversion)
 		if (conversion_thread_.joinable()) {
 			// Notify the conversion thread since it's running
-			conversion_input_cond_.notify_one();
+			conversion_input_.notify();
 		}
 }
 

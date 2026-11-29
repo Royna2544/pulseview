@@ -126,8 +126,7 @@ private:
 
 	uint8_t error_type_;
 
-	mutable mutex input_mutex_;
-	mutable condition_variable gen_input_cond_;
+	Notifier gen_input_;
 
 	std::thread gen_thread_;
 	atomic<bool> gen_interrupt_;
