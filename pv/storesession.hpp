@@ -94,6 +94,9 @@ Q_SIGNALS:
 
 	void store_successful();
 
+	/// Emitted by the store thread when it is about to end.
+	void finished();
+
 private:
 	const string file_name_;
 	const shared_ptr<sigrok::OutputFormat> output_format_;

@@ -316,11 +316,15 @@ void StoreSession::store_proc(vector< shared_ptr<data::SignalBase> > achannel_li
 	// Zeroing the progress variables indicates completion
 	units_stored_ = unit_count_ = 0;
 
-	store_successful();
+	// A cancelled or failed save leaves the data unsaved
+	if (!interrupt_ && error_.isEmpty())
+		store_successful();
 	progress_updated();
 
 	output_.reset();
 	output_stream_.close();
+
+	finished();
 }
 
 }  // namespace pv

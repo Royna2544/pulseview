@@ -63,10 +63,15 @@ private:
 private Q_SLOTS:
 	void on_progress_updated();
 	void on_cancel();
+	void on_store_finished();
 
 private:
 	pv::StoreSession session_;
 	atomic<bool> showing_error_;
+
+	// The dialog is deleted once it is closed and the store thread ended,
+	// so that closing it never waits for the thread
+	bool closing_, store_finished_;
 };
 
 }  // namespace dialogs

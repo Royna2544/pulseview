@@ -44,10 +44,14 @@ StoreProgress::StoreProgress(const QString &file_name,
 	QProgressDialog(tr("Saving..."), tr("Cancel"), 0, 0, parent),
 	session_(file_name.toStdString(), output_format, options, sample_range,
 		session),
-	showing_error_(false)
+	showing_error_(false),
+	closing_(false),
+	store_finished_(false)
 {
 	connect(&session_, SIGNAL(progress_updated()),
 		this, SLOT(on_progress_updated()));
+	connect(&session_, SIGNAL(finished()),
+		this, SLOT(on_store_finished()));
 	connect(&session_, SIGNAL(store_successful()),
 		&session, SLOT(on_data_saved()));
 	connect(this, SIGNAL(canceled()), this, SLOT(on_cancel()));
@@ -75,8 +79,10 @@ void StoreProgress::run()
 {
 	if (session_.start())
 		show();
-	else
+	else {
+		store_finished_ = true;  // No store thread was started
 		show_error();
+	}
 }
 
 void StoreProgress::show_error()
@@ -99,8 +105,20 @@ void StoreProgress::closeEvent(QCloseEvent*)
 	session_.cancel();
 
 	// Closing doesn't mean we're going to be destroyed because our parent
-	// still owns our handle. Make sure this stale instance doesn't hang around.
-	deleteLater();
+	// still owns our handle. Make sure this stale instance doesn't hang around,
+	// but only once the store thread is done: deleting the dialog joins it,
+	// which can take a block's worth of compression after cancelling.
+	closing_ = true;
+	hide();
+	if (store_finished_)
+		deleteLater();
+}
+
+void StoreProgress::on_store_finished()
+{
+	store_finished_ = true;
+	if (closing_)
+		deleteLater();
 }
 
 void StoreProgress::on_progress_updated()
