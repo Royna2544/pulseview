@@ -173,6 +173,14 @@ public:
 		uint32_t segment_id, uint64_t start_sample, uint64_t end_sample) const;
 
 	/**
+	 * What to draw of a single row for a sample range at a zoom level, see
+	 * RowData::get_annotation_blocks().
+	 */
+	void get_annotation_blocks(vector<pv::data::decode::AnnotationBlock> &dest,
+		const Row* row, uint32_t segment_id, uint64_t start_sample,
+		uint64_t end_sample, double samples_per_pixel) const;
+
+	/**
 	 * Extracts annotations from all rows into a vector.
 	 * Note: The annotations may be unsorted and only annotations that fully
 	 * fit into the sample range are considered.

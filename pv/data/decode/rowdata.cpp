@@ -34,6 +34,12 @@ namespace decode {
 
 const size_t RowData::IndexBlockSize = 64;
 
+// Levels are only kept if they have at most 1/SpanMinReduction as many runs
+// as annotations, checked once SpanCheckCount annotations are covered
+static const size_t SpanMinReduction = 4;
+static const size_t SpanCheckCount = 4096;
+static const unsigned int SpanMaxLevel = 31;
+
 RowData::RowData(Row* row) :
 	row_(row),
 	prev_ann_start_sample_(0)
@@ -112,6 +118,129 @@ void RowData::get_annotation_subset(
 	}
 }
 
+bool RowData::all_classes_visible() const
+{
+	for (AnnotationClass* c : row_->ann_classes())
+		if (!c->visible())
+			return false;
+	return true;
+}
+
+void RowData::get_annotation_blocks(vector<AnnotationBlock> &dest,
+	uint64_t start_sample, uint64_t end_sample, double samples_per_pixel) const
+{
+	SpanLevel* level = all_classes_visible() ?
+		span_level(samples_per_pixel) : nullptr;
+
+	if (!level) {
+		deque<const Annotation*> anns;
+		get_annotation_subset(anns, start_sample, end_sample);
+		for (const Annotation* a : anns)
+			dest.push_back({a, a->start_sample(), a->end_sample(), a->end_sample(),
+				1, a->ann_class_id(), true});
+		return;
+	}
+
+	const vector<Span>& spans = level->spans;
+
+	// The first annotation that can overlap the range, as in
+	// get_annotation_subset(), and the run that contains it
+	const size_t first_block = upper_bound(block_max_end_.begin(),
+		block_max_end_.end(), start_sample) - block_max_end_.begin();
+	const size_t first_ann = first_block * IndexBlockSize;
+
+	auto it = upper_bound(spans.begin(), spans.end(), first_ann,
+		[](size_t idx, const Span& s) { return idx < s.first; });
+	if (it != spans.begin())
+		it--;
+
+	const auto last = upper_bound(it, spans.end(), end_sample,
+		[](uint64_t sample, const Span& s) { return sample < s.start_sample; });
+
+	for (; it != last; it++)
+		if (it->max_end > start_sample)
+			dest.push_back({&annotations_[it->first], it->start_sample,
+				it->first_end, it->last_end, it->count, it->first_class,
+				it->uniform_class});
+}
+
+RowData::SpanLevel* RowData::span_level(double samples_per_pixel) const
+{
+	// The coarsest level whose gap is at most a pixel
+	unsigned int k = 0;
+	double gap = 4;
+	while ((gap <= samples_per_pixel) && (k < SpanMaxLevel)) {
+		k++;
+		gap *= 4;
+	}
+	if (k == 0)
+		return nullptr;
+
+	if (span_levels_.size() < k)
+		span_levels_.resize(k);
+
+	SpanLevel &level = span_levels_[k - 1];
+	if (level.gap == 0)
+		level.gap = (uint64_t)1 << (2 * k);
+
+	if (level.useless)
+		return nullptr;
+
+	extend_span_level(level);
+
+	return level.useless ? nullptr : &level;
+}
+
+void RowData::extend_span_level(SpanLevel &level) const
+{
+	const uint64_t gap = level.gap;
+
+	for (size_t i = level.built; i < annotations_.size(); i++) {
+		const Annotation &a = annotations_[i];
+		const bool is_short = (a.end_sample() - a.start_sample()) < gap;
+
+		Span* s = level.spans.empty() ? nullptr : &level.spans.back();
+		const bool join = s && s->joinable && is_short &&
+			(((a.end_sample() > s->last_end) ? a.end_sample() - s->last_end :
+				s->last_end - a.end_sample()) < gap);
+
+		if (join) {
+			s->last_end = a.end_sample();
+			s->max_end = max(s->max_end, a.end_sample());
+			s->count++;
+			if (a.ann_class_id() != s->first_class)
+				s->uniform_class = false;
+		} else
+			level.spans.push_back({a.start_sample(), a.end_sample(),
+				a.end_sample(), a.end_sample(), i, 1, a.ann_class_id(),
+				true, is_short});
+	}
+	level.built = annotations_.size();
+
+	if ((level.built >= SpanCheckCount) &&
+		(level.spans.size() * SpanMinReduction > level.built)) {
+		level.useless = true;
+		vector<Span>().swap(level.spans);
+	}
+}
+
+void RowData::truncate_span_levels(size_t pos)
+{
+	for (SpanLevel &level : span_levels_) {
+		if (level.useless || (level.built <= pos))
+			continue;
+
+		// Drop the run containing pos and all after it
+		auto it = upper_bound(level.spans.begin(), level.spans.end(), pos,
+			[](size_t idx, const Span& s) { return idx < s.first; });
+		if (it != level.spans.begin())
+			it--;
+		level.spans.erase(it, level.spans.end());
+		level.built = level.spans.empty() ? 0 :
+			level.spans.back().first + level.spans.back().count;
+	}
+}
+
 const deque<Annotation>& RowData::annotations() const
 {
 	return annotations_;
@@ -170,6 +299,7 @@ const Annotation* RowData::emplace_annotation(uint64_t start_sample,
 			texts, ann_class_id, this);
 		result = &(*it);
 		update_index(it - annotations_.begin());
+		truncate_span_levels(it - annotations_.begin());
 	} else {
 		annotations_.emplace_back(start_sample, end_sample,
 			texts, ann_class_id, this);

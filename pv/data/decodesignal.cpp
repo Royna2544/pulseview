@@ -45,6 +45,7 @@ using std::min;
 using std::out_of_range;
 using std::shared_ptr;
 using std::unique_lock;
+using pv::data::decode::AnnotationBlock;
 using pv::data::decode::AnnotationClass;
 using pv::data::decode::DecodeChannel;
 
@@ -645,6 +646,25 @@ void DecodeSignal::get_annotation_subset(deque<const Annotation*> &dest,
 		rd = &(row_it->second);
 
 	rd->get_annotation_subset(dest, start_sample, end_sample);
+}
+
+void DecodeSignal::get_annotation_blocks(vector<AnnotationBlock> &dest,
+	const Row* row, uint32_t segment_id, uint64_t start_sample,
+	uint64_t end_sample, double samples_per_pixel) const
+{
+	unique_lock<mutex> lock = lock_output_for_reading();
+
+	if (segment_id >= segments_.size())
+		return;
+
+	const DecodeSegment* segment = &(segments_.at(segment_id));
+
+	auto row_it = segment->annotation_rows.find(row);
+	if (row_it == segment->annotation_rows.end())
+		return;
+
+	row_it->second.get_annotation_blocks(dest, start_sample, end_sample,
+		samples_per_pixel);
 }
 
 void DecodeSignal::get_annotation_subset(deque<const Annotation*> &dest,

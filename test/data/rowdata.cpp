@@ -24,6 +24,8 @@
 #include <deque>
 #include <memory>
 #include <random>
+#include <tuple>
+#include <vector>
 
 #include <boost/test/unit_test.hpp>
 
@@ -31,11 +33,13 @@
 #include "pv/data/decode/decoder.hpp"
 #include "pv/data/decode/row.hpp"
 #include "pv/data/decode/rowdata.hpp"
+#include "pv/views/trace/annotationmerge.hpp"
 
 using std::deque;
 using std::unique_ptr;
 
 using pv::data::decode::Annotation;
+using pv::data::decode::AnnotationBlock;
 using pv::data::decode::Decoder;
 using pv::data::decode::RowData;
 
@@ -112,9 +116,82 @@ void fill(FakeDecoder &f, std::mt19937_64 &rng, size_t count)
 	}
 }
 
+// One draw call of merge_annotation_blocks(): kind 0 = single, 1 = block
+typedef std::tuple<int, double, double, uint32_t, bool, const Annotation*> DrawOp;
+
+std::vector<DrawOp> draw_ops(const std::vector<AnnotationBlock>& items,
+	double samples_per_pixel, double pixels_offset)
+{
+	std::vector<DrawOp> ops;
+	pv::views::trace::merge_annotation_blocks(items, samples_per_pixel,
+		pixels_offset, 10,
+		[](const Annotation*, qreal width) { return width >= 20; },
+		[&](const Annotation* a) { ops.emplace_back(0, 0, 0, 0, true, a); },
+		[&](qreal start, qreal end, uint32_t c, bool uniform) {
+			ops.emplace_back(1, start, end, c, uniform, nullptr); });
+	return ops;
+}
+
+// What DecodeTrace drew from before: every annotation on its own
+std::vector<AnnotationBlock> single_blocks(const FakeDecoder &f,
+	uint64_t start, uint64_t end)
+{
+	deque<const Annotation*> anns;
+	f.row_data->get_annotation_subset(anns, start, end);
+	std::vector<AnnotationBlock> items;
+	for (const Annotation* a : anns)
+		items.push_back({a, a->start_sample(), a->end_sample(), a->end_sample(),
+			1, a->ann_class_id(), true});
+	return items;
+}
+
 }  // namespace
 
 BOOST_AUTO_TEST_SUITE(RowDataTest)
+
+BOOST_AUTO_TEST_CASE(BlocksDrawLikeSingleAnnotations)
+{
+	FakeDecoder f;
+	std::mt19937_64 rng(3);
+	const double rates[] = { 1, 3, 4, 5, 15, 16, 17, 63, 100, 1000, 4096, 1e4, 1e5, 1e6 };
+
+	for (int phase = 0; phase < 3; phase++) {
+		// More annotations after the levels exist: appends extend them,
+		// out-of-order inserts trim them
+		fill(f, rng, 30000);
+		const uint64_t max_sample = f.row_data->get_max_sample();
+
+		for (double spp : rates)
+			for (double offset : { 0.0, 0.37, 123.5 }) {
+				std::vector<AnnotationBlock> blocks;
+				f.row_data->get_annotation_blocks(blocks, 0, max_sample, spp);
+				BOOST_REQUIRE(draw_ops(blocks, spp, offset) ==
+					draw_ops(single_blocks(f, 0, max_sample), spp, offset));
+
+				// Fewer items when zoomed out
+				if (spp >= 1000)
+					BOOST_CHECK(blocks.size() * 4 < f.row_data->get_annotation_count());
+			}
+
+		// A window: same visibility, and nothing is lost inside it
+		for (int q = 0; q < 200; q++) {
+			const uint64_t start = rng() % max_sample, end = start + rng() % 200000;
+			std::vector<AnnotationBlock> blocks;
+			f.row_data->get_annotation_blocks(blocks, start, end, 1000);
+			BOOST_REQUIRE_EQUAL(blocks.empty(), single_blocks(f, start, end).empty());
+		}
+	}
+
+	// With a class hidden, every annotation is still visited and filtered
+	f.decoder->get_ann_class_by_id(1)->set_visible(false);
+	const uint64_t max_sample = f.row_data->get_max_sample();
+	std::vector<AnnotationBlock> blocks;
+	f.row_data->get_annotation_blocks(blocks, 0, max_sample, 1e4);
+	BOOST_CHECK(draw_ops(blocks, 1e4, 0) ==
+		draw_ops(single_blocks(f, 0, max_sample), 1e4, 0));
+	for (const AnnotationBlock& b : blocks)
+		BOOST_REQUIRE(b.count == 1 && b.first_class == 0);
+}
 
 BOOST_AUTO_TEST_CASE(SubsetMatchesBruteForce)
 {
@@ -185,7 +262,20 @@ BOOST_AUTO_TEST_CASE(NarrowWindowCost)
 
 	BOOST_CHECK(found > 0);
 
+	// Zoomed out to the whole row: first call builds the level
+	auto t3 = std::chrono::steady_clock::now();
+	std::vector<AnnotationBlock> blocks;
+	f.row_data->get_annotation_blocks(blocks, 0, max_sample, max_sample / 1920.0);
+	auto t4 = std::chrono::steady_clock::now();
+	blocks.clear();
+	f.row_data->get_annotation_blocks(blocks, 0, max_sample, max_sample / 1920.0);
+	auto t5 = std::chrono::steady_clock::now();
+	BOOST_CHECK(!blocks.empty());
+
 	using us = std::chrono::microseconds;
+	BOOST_TEST_MESSAGE("NarrowWindowCost: 1M annotations, whole row at 1920 px: first "
+		<< std::chrono::duration_cast<us>(t4 - t3).count() << " us (builds level), then "
+		<< std::chrono::duration_cast<us>(t5 - t4).count() << " us, " << blocks.size() << " blocks");
 	BOOST_TEST_MESSAGE("NarrowWindowCost: 1M annotations, 10k-sample window: indexed "
 		<< std::chrono::duration_cast<us>(t1 - t0).count() / queries << " us, linear "
 		<< std::chrono::duration_cast<us>(t2 - t1).count() / queries << " us per query ("

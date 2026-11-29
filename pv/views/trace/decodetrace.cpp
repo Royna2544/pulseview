@@ -43,6 +43,7 @@
 #include <QToolTip>
 
 #include "decodetrace.hpp"
+#include "annotationmerge.hpp"
 #include "view.hpp"
 #include "viewport.hpp"
 
@@ -71,6 +72,7 @@ using std::tie;
 using std::vector;
 
 using pv::data::decode::Annotation;
+using pv::data::decode::AnnotationBlock;
 using pv::data::decode::AnnotationClass;
 using pv::data::decode::Row;
 using pv::data::decode::DecodeChannel;
@@ -314,14 +316,15 @@ void DecodeTrace::paint_mid(QPainter &p, ViewItemPaintParams &pp)
 			continue;
 		}
 
-		deque<const Annotation*> annotations;
-		decode_signal_->get_annotation_subset(annotations, r.decode_row,
-			current_segment_, sample_range.first, sample_range.second);
+		vector<AnnotationBlock> blocks;
+		decode_signal_->get_annotation_blocks(blocks, r.decode_row,
+			current_segment_, sample_range.first, sample_range.second,
+			get_pixels_offset_samples_per_pixel().second);
 
 		// Show row if there are visible annotations, when user wants to see
 		// all rows that have annotations somewhere and this one is one of them
 		// or when the row has at least one hidden annotation class
-		r.currently_visible = !annotations.empty();
+		r.currently_visible = !blocks.empty();
 		if (!r.currently_visible) {
 			size_t ann_count = decode_signal_->get_annotation_count(r.decode_row, current_segment_);
 			r.currently_visible = ((always_show_all_rows_ || r.has_hidden_classes) &&
@@ -329,7 +332,7 @@ void DecodeTrace::paint_mid(QPainter &p, ViewItemPaintParams &pp)
 		}
 
 		if (r.currently_visible) {
-			draw_annotations(annotations, p, pp, y, r);
+			draw_annotations(blocks, p, pp, y, r);
 			y += r.height;
 			visible_rows++;
 		}
@@ -715,89 +718,25 @@ void DecodeTrace::mouse_left_press_event(const QMouseEvent* event)
 	}
 }
 
-void DecodeTrace::draw_annotations(deque<const Annotation*>& annotations,
+void DecodeTrace::draw_annotations(const vector<AnnotationBlock>& blocks,
 		QPainter &p, const ViewItemPaintParams &pp, int y, const DecodeTraceRow& row)
 {
-	uint32_t block_class = 0;
-	bool block_class_uniform = true;
-	qreal block_start = 0;
-	int block_ann_count = 0;
-
-	const Annotation* prev_ann;
-	qreal prev_end = INT_MIN;
-
-	qreal a_end;
-
 	double samples_per_pixel, pixels_offset;
 	tie(pixels_offset, samples_per_pixel) =
 		get_pixels_offset_samples_per_pixel();
 
-	// Gather all annotations that form a visual "block" and draw them as such
-	for (const Annotation* a : annotations) {
-
-		const qreal abs_a_start = a->start_sample() / samples_per_pixel;
-		const qreal abs_a_end   = a->end_sample() / samples_per_pixel;
-
-		const qreal a_start = abs_a_start - pixels_offset;
-		a_end = abs_a_end - pixels_offset;
-
-		const qreal a_width = a_end - a_start;
-		const qreal delta = a_end - prev_end;
-
-		bool a_is_separate = false;
-
-		// Annotation wider than the threshold for a useful label width?
-		if (a_width >= min_useful_label_width_) {
-			for (const QString &ann_text : *(a->annotations())) {
-				const qreal w = p.boundingRect(QRectF(), 0, ann_text).width();
-				// Annotation wide enough to fit a label? Don't put it in a block then
-				if (w <= a_width) {
-					a_is_separate = true;
-					break;
-				}
-			}
-		}
-
-		// Were the previous and this annotation more than a pixel apart?
-		if ((abs(delta) > 1) || a_is_separate) {
-			// Block was broken, draw annotations that form the current block
-			if (block_ann_count == 1)
-				draw_annotation(prev_ann, p, pp, y, row);
-			else if (block_ann_count > 0)
-				draw_annotation_block(block_start, prev_end, block_class,
-					block_class_uniform, p, y, row);
-
-			block_ann_count = 0;
-		}
-
-		if (a_is_separate) {
-			draw_annotation(a, p, pp, y, row);
-			// Next annotation must start a new block. delta will be > 1
-			// because we set prev_end to INT_MIN but that's okay since
-			// block_ann_count will be 0 and nothing will be drawn
-			prev_end = INT_MIN;
-			block_ann_count = 0;
-		} else {
-			prev_end = a_end;
-			prev_ann = a;
-
-			if (block_ann_count == 0) {
-				block_start = a_start;
-				block_class = a->ann_class_id();
-				block_class_uniform = true;
-			} else
-				if (a->ann_class_id() != block_class)
-					block_class_uniform = false;
-
-			block_ann_count++;
-		}
-	}
-
-	if (block_ann_count == 1)
-		draw_annotation(prev_ann, p, pp, y, row);
-	else if (block_ann_count > 0)
-		draw_annotation_block(block_start, prev_end, block_class,
-			block_class_uniform, p, y, row);
+	merge_annotation_blocks(blocks, samples_per_pixel, pixels_offset,
+		min_useful_label_width_,
+		[&](const Annotation* a, qreal a_width) {
+			// Annotation wide enough to fit a label? Don't put it in a block then
+			for (const QString &ann_text : *(a->annotations()))
+				if (p.boundingRect(QRectF(), 0, ann_text).width() <= a_width)
+					return true;
+			return false;
+		},
+		[&](const Annotation* a) { draw_annotation(a, p, pp, y, row); },
+		[&](qreal start, qreal end, uint32_t ann_class, bool uniform) {
+			draw_annotation_block(start, end, ann_class, uniform, p, y, row); });
 }
 
 void DecodeTrace::draw_annotation(const Annotation* a, QPainter &p,

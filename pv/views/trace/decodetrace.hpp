@@ -41,6 +41,7 @@
 #include <pv/data/decode/decoder.hpp>
 #include <pv/data/decode/annotation.hpp>
 #include <pv/data/decode/row.hpp>
+#include <pv/data/decode/rowdata.hpp>
 #include <pv/data/signalbase.hpp>
 
 #define DECODETRACE_SHOW_RENDER_TIME 0
@@ -192,8 +193,8 @@ public:
 	virtual void mouse_left_press_event(const QMouseEvent* event);
 
 private:
-	void draw_annotations(deque<const Annotation*>& annotations, QPainter &p,
-		const ViewItemPaintParams &pp, int y, const DecodeTraceRow& row);
+	void draw_annotations(const vector<pv::data::decode::AnnotationBlock>& blocks,
+		QPainter &p, const ViewItemPaintParams &pp, int y, const DecodeTraceRow& row);
 
 	void draw_annotation(const Annotation* a, QPainter &p,
 		const ViewItemPaintParams &pp, int y, const DecodeTraceRow& row) const;
