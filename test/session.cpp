@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <deque>
+#include <list>
 #include <memory>
 #include <vector>
 
@@ -26,6 +27,7 @@
 #include <QApplication>
 #include <QElapsedTimer>
 #include <QSettings>
+#include <QTemporaryDir>
 #include <QTemporaryFile>
 #include <QTimer>
 
@@ -36,10 +38,17 @@
 #include <libsigrokcxx/libsigrokcxx.hpp>
 
 #include "pv/devicemanager.hpp"
+#include "pv/data/analog.hpp"
+#include "pv/data/analogsegment.hpp"
+#include "pv/data/logic.hpp"
+#include "pv/data/logicsegment.hpp"
+#include "pv/data/mathsignal.hpp"
 #include "pv/data/signalbase.hpp"
 #include "pv/devices/hardwaredevice.hpp"
 #include "pv/logging.hpp"
+#include "pv/dialogs/storeprogress.hpp"
 #include "pv/session.hpp"
+#include "pv/storesession.hpp"
 #include "test/test.hpp"
 
 #ifdef ENABLE_DECODE
@@ -205,6 +214,22 @@ struct SessionFixture
 		session->session()->set_trigger(trigger);
 	}
 
+	/// Captures n samples of random data on the demo device.
+	void capture_random(uint64_t n)
+	{
+		BOOST_REQUIRE(open_device());
+		for (auto& entry : device->device()->channel_groups())
+			if (entry.first == "Logic")
+				entry.second->config_set(sigrok::ConfigKey::PATTERN_MODE,
+					Glib::Variant<Glib::ustring>::create("random"));
+		configure(n);
+
+		session->start_capture([](const QString) {});
+		BOOST_REQUIRE(watch.wait_for([&]() {
+			return Session::is_idle(session->get_capture_state()); }, 60000));
+		BOOST_REQUIRE_EQUAL(session->get_segment_sample_count(0), n);
+	}
+
 	bool wait_state(int state, int timeout_ms)
 	{
 		return watch.wait_for([&]() {
@@ -219,6 +244,199 @@ struct SessionFixture
 };
 
 }  // namespace
+
+/// Signals that are worked on by their own threads.
+struct WorkerFixture : public SessionFixture
+{
+	static const uint64_t N = 10000000;
+
+	shared_ptr<pv::data::SignalBase> first_analog()
+	{
+		for (auto& sb : session->signalbases())
+			if (sb->type() == pv::data::SignalBase::AnalogChannel)
+				return sb;
+		return nullptr;
+	}
+
+	static uint64_t converted(const shared_ptr<pv::data::SignalBase>& sb)
+	{
+		shared_ptr<pv::data::Logic> logic = sb->logic_data();
+		return (logic && !logic->logic_segments().empty()) ?
+			logic->logic_segments().front()->get_sample_count() : 0;
+	}
+
+	static uint64_t generated(const shared_ptr<pv::data::MathSignal>& ms)
+	{
+		shared_ptr<pv::data::Analog> analog = ms->analog_data();
+		return (analog && !analog->analog_segments().empty()) ?
+			analog->analog_segments().front()->get_sample_count() : 0;
+	}
+};
+
+BOOST_FIXTURE_TEST_SUITE(WorkerTest, WorkerFixture)
+
+BOOST_AUTO_TEST_CASE(ConversionRestart)
+{
+	if (device->hardware_device()->driver()->name() != "demo")
+		return;
+
+	capture_random(N);
+	shared_ptr<pv::data::SignalBase> sb = first_analog();
+	BOOST_REQUIRE(sb);
+
+	qint64 max_ms = 0;
+	for (int i = 0; i < 5; i++) {
+		sb->set_conversion_type((i % 2) ? pv::data::SignalBase::A2LConversionBySchmittTrigger :
+			pv::data::SignalBase::A2LConversionByThreshold);
+		BOOST_REQUIRE(watch.wait_for([&]() { return converted(sb) > 0; }, 60000));
+
+		// Change it while the conversion is running
+		QElapsedTimer t;
+		t.start();
+		sb->set_conversion_type(pv::data::SignalBase::NoConversion);
+		max_ms = std::max(max_ms, t.elapsed());
+	}
+
+	sb->set_conversion_type(pv::data::SignalBase::A2LConversionByThreshold);
+	BOOST_REQUIRE(watch.wait_for([&]() { return converted(sb) >= N; }, 120000));
+	BOOST_TEST_MESSAGE("ConversionRestart: changing the conversion blocked up to "
+		<< max_ms << " ms");
+}
+
+BOOST_AUTO_TEST_CASE(MathRestart)
+{
+	if (device->hardware_device()->driver()->name() != "demo")
+		return;
+
+	capture_random(N);
+	shared_ptr<pv::data::SignalBase> sb = first_analog();
+	BOOST_REQUIRE(sb);
+
+	auto ms = make_shared<pv::data::MathSignal>(*session);
+	session->add_generated_signal(ms);
+
+	qint64 max_ms = 0;
+	for (int i = 0; i < 5; i++) {
+		ms->set_expression(sb->name() + ((i % 2) ? " * 3" : " * 2"));
+		BOOST_REQUIRE(watch.wait_for([&]() { return generated(ms) > 0; }, 60000));
+
+		QElapsedTimer t;
+		t.start();
+		ms->set_expression(sb->name() + " + 1");
+		max_ms = std::max(max_ms, t.elapsed());
+		BOOST_REQUIRE(watch.wait_for([&]() { return generated(ms) > 0; }, 60000));
+	}
+
+	BOOST_REQUIRE(watch.wait_for([&]() { return generated(ms) >= N; }, 120000));
+	BOOST_TEST_MESSAGE("MathRestart: changing the expression blocked up to "
+		<< max_ms << " ms");
+	session->remove_generated_signal(ms);
+}
+
+BOOST_AUTO_TEST_CASE(SaveCancel)
+{
+	if (device->hardware_device()->driver()->name() != "demo")
+		return;
+
+	capture_random(N);
+
+	QTemporaryDir dir;
+	BOOST_REQUIRE(dir.isValid());
+	const std::string file = dir.filePath("cancel.sr").toStdString();
+
+	pv::StoreSession store(file,
+		Session::sr_context->output_formats()["srzip"],
+		std::map<std::string, Glib::VariantBase>(), std::make_pair(0, 0), *session);
+	BOOST_REQUIRE_MESSAGE(store.start(), store.error().toStdString());
+
+	// Cancel once the first block is being written
+	BOOST_REQUIRE(watch.wait_for([&]() { return store.progress().first > 0; }, 60000));
+	QElapsedTimer t;
+	t.start();
+	store.cancel();
+	store.wait();
+	BOOST_TEST_MESSAGE("SaveCancel: StoreSession cancel() + wait() took " << t.elapsed() << " ms");
+	BOOST_CHECK(!session->data_saved());
+}
+
+BOOST_AUTO_TEST_CASE(SaveDialogClose)
+{
+	if (device->hardware_device()->driver()->name() != "demo")
+		return;
+
+	capture_random(N);
+
+	QTemporaryDir dir;
+	BOOST_REQUIRE(dir.isValid());
+
+	auto *dlg = new pv::dialogs::StoreProgress(dir.filePath("close.sr"),
+		Session::sr_context->output_formats()["srzip"],
+		std::map<std::string, Glib::VariantBase>(), std::make_pair(0, 0), *session);
+	bool destroyed = false;
+	QObject::connect(dlg, &QObject::destroyed, [&]() { destroyed = true; });
+	dlg->run();
+	BOOST_REQUIRE(watch.wait_for([&]() { return dlg->value() > 0; }, 60000));
+
+	// What the Cancel button and closing the window lead to
+	watch.reset();
+	QElapsedTimer t;
+	t.start();
+	dlg->close();
+	const qint64 close_ms = t.elapsed();
+
+	BOOST_REQUIRE(watch.wait_for([&]() { return destroyed; }, 10000));
+	BOOST_TEST_MESSAGE("SaveDialogClose: close() took " << close_ms
+		<< " ms, dialog deleted after " << t.elapsed() << " ms, max GUI stall "
+		<< watch.max_gap_ms() << " ms");
+	BOOST_CHECK(close_ms < 50);
+	BOOST_CHECK(watch.max_gap_ms() < 100);
+	BOOST_CHECK(!session->data_saved());
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_FIXTURE_TEST_SUITE(ScanTest, SessionFixture)
+
+BOOST_AUTO_TEST_CASE(AsyncScan)
+{
+	shared_ptr<sigrok::Driver> driver = device->hardware_device()->driver();
+
+	bool done = false;
+	std::list< shared_ptr<pv::devices::HardwareDevice> > found;
+	watch.reset();
+	QElapsedTimer t;
+	t.start();
+	device_manager->driver_scan_async(driver, {},
+		[&](std::list< shared_ptr<pv::devices::HardwareDevice> > devices) {
+			done = true;
+			found = devices;
+		});
+	const qint64 call_ms = t.elapsed();
+
+	// The result arrives through the event loop
+	BOOST_CHECK(!done);
+	BOOST_REQUIRE(watch.wait_for([&]() { return done; }, 30000));
+	BOOST_TEST_MESSAGE("AsyncScan (" << driver->name() << "): call took " << call_ms
+		<< " ms, scan " << t.elapsed() << " ms, max GUI stall " << watch.max_gap_ms() << " ms");
+	BOOST_CHECK(!found.empty());
+	for (const auto& d : found)
+		BOOST_CHECK(std::find(device_manager->devices().begin(),
+			device_manager->devices().end(), d) != device_manager->devices().end());
+}
+
+BOOST_AUTO_TEST_CASE(ScanOutlivedByCompletion)
+{
+	// Destroying the device manager with a scan in flight must not call back
+	auto dm = make_shared<pv::DeviceManager>(Session::sr_context, "", false);
+	bool called = false;
+	dm->driver_scan_async(device->hardware_device()->driver(), {},
+		[&](std::list< shared_ptr<pv::devices::HardwareDevice> >) { called = true; });
+	dm.reset();
+	watch.wait_for([]() { return false; }, 200);
+	BOOST_CHECK(!called);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
 
 BOOST_FIXTURE_TEST_SUITE(SessionTest, SessionFixture)
 
@@ -410,22 +628,6 @@ struct DecodeFixture : public SessionFixture
 			srd_decoder_load_all();
 			srd_ready = true;
 		}
-	}
-
-	/// Captures n samples of random data on the demo device.
-	void capture_random(uint64_t n)
-	{
-		BOOST_REQUIRE(open_device());
-		for (auto& entry : device->device()->channel_groups())
-			if (entry.first == "Logic")
-				entry.second->config_set(sigrok::ConfigKey::PATTERN_MODE,
-					Glib::Variant<Glib::ustring>::create("random"));
-		configure(n);
-
-		session->start_capture([](const QString) {});
-		BOOST_REQUIRE(watch.wait_for([&]() {
-			return Session::is_idle(session->get_capture_state()); }, 60000));
-		BOOST_REQUIRE_EQUAL(session->get_segment_sample_count(0), n);
 	}
 
 	/// Adds an SPI decoder on the first logic channels.
