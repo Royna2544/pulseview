@@ -36,6 +36,7 @@
 
 #include <boost/filesystem.hpp>
 
+#include <pv/devicethread.hpp>
 #include <pv/devices/hardwaredevice.hpp>
 #include <pv/util.hpp>
 
@@ -59,7 +60,8 @@ namespace pv {
 
 DeviceManager::DeviceManager(shared_ptr<Context> context,
 	std::string driver, bool do_scan) :
-	context_(context)
+	context_(context),
+	alive_(std::make_shared<bool>(true))
 {
 	unique_ptr<QProgressDialog> progress(new QProgressDialog("",
 		QObject::tr("Cancel"), 0, context->drivers().size() + 1));
@@ -147,6 +149,12 @@ DeviceManager::DeviceManager(shared_ptr<Context> context,
 		}
 	}
 	progress->setValue(entry_num++);
+}
+
+DeviceManager::~DeviceManager()
+{
+	// Finish a scan in progress before the devices go away
+	scan_thread_.reset();
 }
 
 const shared_ptr<sigrok::Context>& DeviceManager::context() const
@@ -237,45 +245,86 @@ bool DeviceManager::driver_supported(shared_ptr<Driver> driver) const
 	return keys.count(ConfigKey::LOGIC_ANALYZER) | keys.count(ConfigKey::OSCILLOSCOPE);
 }
 
+vector< shared_ptr<sigrok::HardwareDevice> > DeviceManager::scan_devices(
+	shared_ptr<Driver> driver,
+	const map<const ConfigKey *, VariantBase> &drvopts)
+{
+	try {
+		return driver->scan(drvopts);
+	} catch (const sigrok::Error &e) {
+		qWarning() << QApplication::tr("Error when scanning device driver '%1': %2").
+			arg(QString::fromStdString(driver->name()), e.what());
+	}
+
+	return vector< shared_ptr<sigrok::HardwareDevice> >();
+}
+
 list< shared_ptr<devices::HardwareDevice> >
-DeviceManager::driver_scan(
-	shared_ptr<Driver> driver, map<const ConfigKey *, VariantBase> drvopts)
+DeviceManager::add_scanned_devices(shared_ptr<Driver> driver,
+	const vector< shared_ptr<sigrok::HardwareDevice> > &found)
 {
 	list< shared_ptr<devices::HardwareDevice> > driver_devices;
-
-	assert(driver);
-
-	if (!driver_supported(driver))
-		return driver_devices;
 
 	// Remove any device instances from this driver from the device
 	// list. They will not be valid after the scan.
 	devices_.remove_if([&](shared_ptr<devices::HardwareDevice> device) {
 		return device->hardware_device()->driver() == driver; });
 
-	try {
-		// Do the scan
-		auto devices = driver->scan(drvopts);
-
-		// Add the scanned devices to the main list, set display names and sort.
-		for (shared_ptr<sigrok::HardwareDevice>& device : devices) {
-			const shared_ptr<devices::HardwareDevice> d(
-				new devices::HardwareDevice(context_, device));
-			driver_devices.push_back(d);
-		}
-
-		devices_.insert(devices_.end(), driver_devices.begin(),
-			driver_devices.end());
-		devices_.sort(bind(&DeviceManager::compare_devices, this, _1, _2));
-		driver_devices.sort(bind(
-			&DeviceManager::compare_devices, this, _1, _2));
-
-	} catch (const sigrok::Error &e) {
-		qWarning() << QApplication::tr("Error when scanning device driver '%1': %2").
-			arg(QString::fromStdString(driver->name()), e.what());
+	// Add the scanned devices to the main list, set display names and sort.
+	for (const shared_ptr<sigrok::HardwareDevice>& device : found) {
+		const shared_ptr<devices::HardwareDevice> d(
+			new devices::HardwareDevice(context_, device));
+		driver_devices.push_back(d);
 	}
 
+	devices_.insert(devices_.end(), driver_devices.begin(),
+		driver_devices.end());
+	devices_.sort(bind(&DeviceManager::compare_devices, this, _1, _2));
+	driver_devices.sort(bind(
+		&DeviceManager::compare_devices, this, _1, _2));
+
 	return driver_devices;
+}
+
+list< shared_ptr<devices::HardwareDevice> >
+DeviceManager::driver_scan(
+	shared_ptr<Driver> driver, map<const ConfigKey *, VariantBase> drvopts)
+{
+	assert(driver);
+
+	if (!driver_supported(driver))
+		return list< shared_ptr<devices::HardwareDevice> >();
+
+	return add_scanned_devices(driver, scan_devices(driver, drvopts));
+}
+
+void DeviceManager::driver_scan_async(shared_ptr<Driver> driver,
+	map<const ConfigKey *, VariantBase> drvopts,
+	function<void (list< shared_ptr<devices::HardwareDevice> >)> done)
+{
+	assert(driver);
+
+	if (!driver_supported(driver)) {
+		done(list< shared_ptr<devices::HardwareDevice> >());
+		return;
+	}
+
+	if (!scan_thread_)
+		scan_thread_.reset(new DeviceThread());
+
+	std::weak_ptr<bool> alive = alive_;
+	scan_thread_->post([this, alive, driver, drvopts, done]() {
+		const vector< shared_ptr<sigrok::HardwareDevice> > found =
+			scan_devices(driver, drvopts);
+
+		// The device manager waits for this job in its destructor, but the
+		// queued call may still be pending then
+		QMetaObject::invokeMethod(QApplication::instance(),
+			[this, alive, driver, found, done]() {
+				if (alive.lock())
+					done(add_scanned_devices(driver, found));
+			}, Qt::QueuedConnection);
+	});
 }
 
 const map<string, string> DeviceManager::get_device_info(

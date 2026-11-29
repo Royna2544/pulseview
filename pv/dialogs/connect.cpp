@@ -23,6 +23,7 @@
 
 #include <QGroupBox>
 #include <QLabel>
+#include <QPointer>
 #include <QRadioButton>
 
 #include "connect.hpp"
@@ -266,8 +267,26 @@ void Connect::scan_pressed()
 		}
 	}
 
-	const list< shared_ptr<HardwareDevice> > devices =
-		device_manager_.driver_scan(driver, drvopts);
+	// Scanning can take seconds (serial ports, network); keep the GUI
+	// responsive and the form locked until it is done
+	form_.setEnabled(false);
+	scan_button_.setEnabled(false);
+	button_box_.button(QDialogButtonBox::Ok)->setDisabled(true);
+	scan_button_.setText(tr("Scanning..."));
+
+	QPointer<Connect> self(this);
+	device_manager_.driver_scan_async(driver, drvopts,
+		[self](list< shared_ptr<HardwareDevice> > devices) {
+			if (self)
+				self->on_scan_finished(devices);
+		});
+}
+
+void Connect::on_scan_finished(const list< shared_ptr<HardwareDevice> > &devices)
+{
+	form_.setEnabled(true);
+	scan_button_.setEnabled(true);
+	scan_button_.setText(tr("&Scan for devices using driver above"));
 
 	for (const shared_ptr<HardwareDevice>& device : devices) {
 		assert(device);

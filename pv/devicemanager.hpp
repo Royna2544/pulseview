@@ -20,6 +20,7 @@
 #ifndef PULSEVIEW_PV_DEVICEMANAGER_HPP
 #define PULSEVIEW_PV_DEVICEMANAGER_HPP
 
+#include <functional>
 #include <list>
 #include <map>
 #include <memory>
@@ -27,6 +28,7 @@
 #include <string>
 #include <vector>
 
+using std::function;
 using std::list;
 using std::map;
 using std::set;
@@ -42,7 +44,10 @@ namespace sigrok {
 class ConfigKey;
 class Context;
 class Driver;
+class HardwareDevice;
 }
+
+class QString;
 
 using sigrok::ConfigKey;
 
@@ -53,6 +58,7 @@ class Device;
 class HardwareDevice;
 }
 
+class DeviceThread;
 class Session;
 
 class DeviceManager
@@ -61,7 +67,7 @@ public:
 	DeviceManager(shared_ptr<sigrok::Context> context,
 		std::string driver, bool do_scan);
 
-	~DeviceManager() = default;
+	~DeviceManager();
 
 	const shared_ptr<sigrok::Context>& context() const;
 
@@ -76,6 +82,15 @@ public:
 		shared_ptr<sigrok::Driver> driver,
 		map<const sigrok::ConfigKey *, Glib::VariantBase> drvopts);
 
+	/**
+	 * Like driver_scan(), but the driver scans on a worker thread so that
+	 * slow scans (serial ports, network) do not block the GUI. The device
+	 * list is updated and done is called on the GUI thread afterwards.
+	 */
+	void driver_scan_async(shared_ptr<sigrok::Driver> driver,
+		map<const sigrok::ConfigKey *, Glib::VariantBase> drvopts,
+		function<void (list< shared_ptr<devices::HardwareDevice> >)> done);
+
 	const map<string, string> get_device_info(
 		const shared_ptr<devices::Device> device);
 
@@ -83,6 +98,16 @@ public:
 		const map<string, string> search_info);
 
 private:
+	/// Runs the driver's scan; may be called on any thread.
+	static vector< shared_ptr<sigrok::HardwareDevice> > scan_devices(
+		shared_ptr<sigrok::Driver> driver,
+		const map<const sigrok::ConfigKey *, Glib::VariantBase> &drvopts);
+
+	/// Replaces the devices of driver in the device list.
+	list< shared_ptr<devices::HardwareDevice> > add_scanned_devices(
+		shared_ptr<sigrok::Driver> driver,
+		const vector< shared_ptr<sigrok::HardwareDevice> > &found);
+
 	bool compare_devices(shared_ptr<devices::Device> a,
 		shared_ptr<devices::Device> b);
 
@@ -94,6 +119,10 @@ protected:
 	shared_ptr<sigrok::Context> context_;
 	list< shared_ptr<devices::HardwareDevice> > devices_;
 	shared_ptr<devices::HardwareDevice> user_spec_device_;
+
+	std::unique_ptr<DeviceThread> scan_thread_;
+	/// Expires with the device manager; guards queued scan completions
+	shared_ptr<bool> alive_;
 };
 
 } // namespace pv

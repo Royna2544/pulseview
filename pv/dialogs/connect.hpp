@@ -20,6 +20,7 @@
 #ifndef PULSEVIEW_PV_DIALOGS_CONNECT_HPP
 #define PULSEVIEW_PV_DIALOGS_CONNECT_HPP
 
+#include <list>
 #include <memory>
 
 #include <QCheckBox>
@@ -70,6 +71,10 @@ private:
 	void populate_serials(shared_ptr<sigrok::Driver> driver);
 
 	void unset_connection();
+
+private:
+	void on_scan_finished(
+		const std::list< std::shared_ptr<pv::devices::HardwareDevice> > &devices);
 
 private Q_SLOTS:
 	void driver_selected(int index);
