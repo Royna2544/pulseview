@@ -223,8 +223,10 @@ void GlobalSettings::apply_theme()
 
 	if (!resource_name.isEmpty()) {
 		QFile file(resource_name);
-		file.open(QFile::ReadOnly | QFile::Text);
-		qApp->setStyleSheet(file.readAll());
+		if (file.open(QFile::ReadOnly | QFile::Text))
+			qApp->setStyleSheet(file.readAll());
+		else
+			qWarning() << "Cannot open theme" << resource_name;
 	} else
 		qApp->setStyleSheet("");
 
