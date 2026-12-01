@@ -1,17 +1,47 @@
 name: Build PulseView artifacts
 
 on:
-  push:                # When the repo itself has a new commit on the master branch
+  push:                # A new commit on the fork's branch
     branches:
-      - master
-    tags:              # When a new tag was created
-  workflow_dispatch:   # When the workflow was started manually from github
-  pull_request:
-    types:
-      - labeled        # When a pull request received a new label (e.g. "provide_binaries")
-      - synchronize    # When a pull request's branch was updated with a new commit
+      - responsive-acquisition
+  schedule:            # Nightly, 18:00 UTC; skipped when nothing changed
+    - cron: "0 18 * * *"
+  workflow_dispatch:   # Started manually from github
+
+permissions:
+  contents: write      # The build workflow replaces the "continuous" release
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
+  check:
+    name: Check for new commits
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Keep in sync with LIBSIGROK_REPO/LIBSIGROK_BRANCH in the build workflow
+          LIBSIGROK_REPO: https://github.com/Royna2544/libsigrok.git
+          LIBSIGROK_BRANCH: responsive-acquisition
+        run: |
+          sr=$(git ls-remote "$LIBSIGROK_REPO" "refs/heads/$LIBSIGROK_BRANCH" | cut -c1-12)
+          want="pulseview=$GITHUB_SHA libsigrok=$sr"
+          have=$(gh release view continuous -R "$GITHUB_REPOSITORY" --json body -q .body 2>/dev/null |
+            sed -n 's/^<!-- \(.*\) -->$/\1/p')
+          echo "release: ${have:-none}, now: $want"
+          if [ "${{ github.event_name }}" = schedule ] && [ "$have" = "$want" ]; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
   call-build-workflow:
     name: Sigrok artifact builder
-    uses: sigrokproject/sigrok-build/.github/workflows/build.yml@master
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    uses: Royna2544/sigrok-build/.github/workflows/build.yml@master
