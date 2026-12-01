@@ -28,6 +28,7 @@
 #include <QHelpEvent>
 #include <QMenu>
 #include <QMessageBox>
+#include <QPointer>
 #include <QSettings>
 #include <QToolTip>
 
@@ -706,12 +707,24 @@ void MainBar::show_session_error(const QString text, const QString info_text)
 	msg.exec();
 }
 
-void MainBar::export_file(shared_ptr<OutputFormat> format, bool selection_only, QString file_name)
+void MainBar::export_file(shared_ptr<OutputFormat> format, bool selection_only,
+	QString file_name)
+{
+	// Stop any currently running capture session and wait until it ends,
+	// so that all samples are in and on_acquisition_finished() has run
+	session_.stop_capture();
+
+	QPointer<MainBar> self(this);
+	session_.when_idle([self, format, selection_only, file_name]() {
+		if (self)
+			self->do_export_file(format, selection_only, file_name);
+	});
+}
+
+void MainBar::do_export_file(shared_ptr<OutputFormat> format,
+	bool selection_only, QString file_name)
 {
 	using pv::dialogs::StoreProgress;
-
-	// Stop any currently running capture session
-	session_.stop_capture();
 
 	QSettings settings;
 	const QString dir = settings.value(SettingSaveDirectory).toString();

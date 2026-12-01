@@ -117,6 +117,8 @@ private:
 	void update_device_config_widgets();
 	void commit_sample_rate();
 	void commit_sample_count();
+	void do_export_file(shared_ptr<sigrok::OutputFormat> format,
+		bool selection_only, QString file_name);
 
 private Q_SLOTS:
 	void show_session_error(const QString text, const QString info_text);

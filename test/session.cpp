@@ -51,17 +51,19 @@
 #include "pv/data/mathsignal.hpp"
 #include "pv/data/signalbase.hpp"
 #include "pv/devices/hardwaredevice.hpp"
+#include "pv/devices/sessionfile.hpp"
 #include "pv/logging.hpp"
 #include "pv/dialogs/storeprogress.hpp"
 #include "pv/session.hpp"
 #include "pv/storesession.hpp"
+#include "pv/toolbars/mainbar.hpp"
+#include "pv/views/trace/view.hpp"
 #include "test/test.hpp"
 
 #ifdef ENABLE_DECODE
 #include "pv/data/decodesignal.hpp"
 #include "pv/data/decode/row.hpp"
 #include "pv/views/trace/logicsignal.hpp"
-#include "pv/views/trace/view.hpp"
 #endif
 
 using std::make_shared;
@@ -398,6 +400,55 @@ BOOST_AUTO_TEST_CASE(SaveDialogClose)
 	BOOST_CHECK(close_ms < 50);
 	BOOST_CHECK(watch.max_gap_ms() < 100);
 	BOOST_CHECK(!session->data_saved());
+}
+
+BOOST_AUTO_TEST_CASE(SaveDuringCapture)
+{
+	if (device->hardware_device()->driver()->name() != "demo")
+		return;
+
+	BOOST_REQUIRE(open_device());
+	configure(0);
+
+	auto view = make_shared<pv::views::trace::View>(*session, true, nullptr);
+	session->register_view(view);
+	auto bar = make_shared<pv::toolbars::MainBar>(*session, nullptr, view.get());
+	session->set_main_bar(bar);
+
+	QTemporaryDir dir;
+	BOOST_REQUIRE(dir.isValid());
+
+	session->start_capture([](const QString) {});
+	BOOST_REQUIRE(watch.wait_for([&]() {
+		return session->get_segment_sample_count(0) > 0; }, 10000));
+
+	session->set_save_path(dir.path());
+	session->set_name("during.sr");
+	bar->action_save()->trigger();
+
+	BOOST_REQUIRE(watch.wait_for([&]() {
+		return Session::is_idle(session->get_capture_state()) &&
+			session->data_saved(); }, 30000));
+	// Make sure no queued completion flips data_saved_ back to false
+	watch.wait_for([]() { return false; }, 100);
+	BOOST_CHECK_EQUAL(session->get_capture_state(), Session::Stopped);
+	BOOST_CHECK(session->data_saved());
+
+	// Wait for StoreProgress to finish deleting itself before checking the file
+	Session loaded(*device_manager, "loaded");
+	bool opened = false;
+	loaded.set_device(make_shared<pv::devices::SessionFile>(
+		Session::sr_context, dir.filePath("during.sr").toStdString()),
+		[&](bool ok) { opened = ok; });
+	BOOST_REQUIRE(watch.wait_for([&]() { return opened; }, 10000));
+	loaded.start_capture([](const QString) {});
+	BOOST_REQUIRE(watch.wait_for([&]() {
+		return loaded.get_capture_state() == Session::Stopped &&
+			loaded.get_segment_sample_count(0) > 0; }, 10000));
+	BOOST_CHECK_EQUAL(loaded.get_segment_sample_count(0),
+		session->get_segment_sample_count(0));
+
+	session->deregister_view(view);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

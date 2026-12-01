@@ -217,6 +217,12 @@ public:
 	void start_capture(function<void (const QString)> error_handler);
 	void stop_capture();
 
+	/**
+	 * Runs fn on the GUI thread once no acquisition is active and no
+	 * device is being opened, immediately if that is the case already.
+	 */
+	void when_idle(function<void ()> fn);
+
 	double get_samplerate() const;
 	Glib::DateTime get_acquisition_start_time() const;
 
@@ -250,11 +256,6 @@ private:
 	void set_capture_state(capture_state state);
 	bool change_capture_state(capture_state from, capture_state to);
 
-	/**
-	 * Runs fn on the GUI thread once no acquisition is active and no
-	 * device is being opened, immediately if that is the case already.
-	 */
-	void when_idle(function<void ()> fn);
 	void run_idle_actions();
 
 	void do_set_device(shared_ptr<devices::Device> device,
