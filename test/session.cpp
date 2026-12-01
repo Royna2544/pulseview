@@ -712,6 +712,44 @@ BOOST_AUTO_TEST_CASE(RestoreReportsCompletion)
 	BOOST_TEST_MESSAGE("RestoreReportsCompletion: max GUI stall " << watch.max_gap_ms() << " ms");
 }
 
+BOOST_AUTO_TEST_CASE(RestoreWithoutWritableTempDir)
+{
+	QTemporaryFile file;
+	BOOST_REQUIRE(file.open());
+	QSettings settings(file.fileName(), QSettings::IniFormat);
+	settings.setValue("device_type", "hardware");
+	settings.beginGroup("device");
+	for (const auto& entry : device_manager->get_device_info(device))
+		settings.setValue(QString::fromStdString(entry.first),
+			QString::fromStdString(entry.second));
+	settings.endGroup();
+	const QString first_channel = QString::fromStdString(
+		device->device()->channels().front()->name());
+	settings.setValue(first_channel + "/name", "kept-without-tmp");
+
+	const QByteArray old_tmpdir = qgetenv("TMPDIR");
+	qputenv("TMPDIR", "/nonexistent-pulseview-tmpdir");
+	const bool tmp_broken = !QTemporaryFile().open();
+
+	Session restored(*device_manager, "restored");
+	bool done = false, ok = false;
+	restored.restore_settings(settings, [&](bool r) { done = true; ok = r; });
+
+	if (old_tmpdir.isNull())
+		qunsetenv("TMPDIR");
+	else
+		qputenv("TMPDIR", old_tmpdir);
+
+	BOOST_REQUIRE(tmp_broken);
+	BOOST_REQUIRE(watch.wait_for([&]() { return done; }, 10000));
+	BOOST_CHECK(ok);
+	bool renamed = false;
+	for (const auto& base : restored.signalbases())
+		if (base->internal_name() == first_channel)
+			renamed = (base->name() == "kept-without-tmp");
+	BOOST_CHECK(renamed);
+}
+
 BOOST_AUTO_TEST_CASE(RestoreMissingDeviceReportsFailure)
 {
 	QTemporaryFile file;

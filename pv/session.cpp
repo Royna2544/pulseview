@@ -28,7 +28,6 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QMetaObject>
-#include <QTemporaryFile>
 
 #include "devicemanager.hpp"
 #include "logging.hpp"
@@ -490,15 +489,17 @@ void Session::restore_setup(QSettings &settings)
  */
 static shared_ptr<QSettings> snapshot_settings(QSettings &settings)
 {
-	shared_ptr<QTemporaryFile> file = make_shared<QTemporaryFile>();
-	if (!file->open())
-		return nullptr;
+	static atomic<uint64_t> next_id{0};
 
-	// The file must outlive the QSettings instance, which writes to it
-	// when destroyed
+	// A unique resource path keeps the QSettings map purely in memory
+	// without touching the filesystem or requiring a writable temp directory
 	shared_ptr<QSettings> copy(
-		new QSettings(file->fileName(), QSettings::IniFormat),
-		[file](QSettings *s) { delete s; });
+		new QSettings(QString(":/session-snapshot/%1").arg(next_id++),
+			QSettings::IniFormat),
+		[](QSettings *s) {
+			s->clear();
+			delete s;
+		});
 
 	for (const QString &key : settings.allKeys())
 		copy->setValue(key, settings.value(key));
