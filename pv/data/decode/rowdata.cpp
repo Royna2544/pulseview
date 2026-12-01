@@ -287,13 +287,9 @@ const Annotation* RowData::emplace_annotation(uint64_t start_sample,
 		// Find location to insert the annotation at
 
 		auto it = annotations_.end();
-		do {
+		while ((it != annotations_.begin()) &&
+			((it - 1)->start_sample() > start_sample))
 			it--;
-		} while ((it->start_sample() > start_sample) && (it != annotations_.begin()));
-
-		// Allow inserting at the front
-		if (it != annotations_.begin())
-			it++;
 
 		it = annotations_.emplace(it, start_sample, end_sample,
 			texts, ann_class_id, this);

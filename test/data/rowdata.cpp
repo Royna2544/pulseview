@@ -108,8 +108,8 @@ void fill(FakeDecoder &f, std::mt19937_64 &rng, size_t count)
 		pos += rng() % 100;
 		uint64_t start = pos, len = 1 + rng() % 50;
 		const unsigned kind = rng() % 100;
-		if (kind < 5 && pos > 2000)
-			start = pos - rng() % 2000;
+		if (kind < 5 && pos > 0)
+			start = pos - rng() % (std::min<uint64_t>(pos, 2000) + 1);
 		else if (kind == 5)
 			len = 1 + rng() % 100000;
 		f.add(start, start + len, rng() % 2);
@@ -233,6 +233,17 @@ BOOST_AUTO_TEST_CASE(EmptyAndOutOfRange)
 	f.row_data->get_annotation_subset(got, 200, 200);  // End is exclusive
 	BOOST_CHECK(got.empty());
 	f.row_data->get_annotation_subset(got, 0, 50);  // Start is inclusive
+	BOOST_REQUIRE_EQUAL(got.size(), 1u);
+	BOOST_CHECK_EQUAL(got[0]->start_sample(), 50u);
+
+	// Insert between the first and second element (stops scan at begin())
+	f.add(70, 80, 0);
+	BOOST_REQUIRE_EQUAL(f.row_data->annotations().size(), 3u);
+	BOOST_CHECK_EQUAL(f.row_data->annotations()[0].start_sample(), 50u);
+	BOOST_CHECK_EQUAL(f.row_data->annotations()[1].start_sample(), 70u);
+	BOOST_CHECK_EQUAL(f.row_data->annotations()[2].start_sample(), 100u);
+	got.clear();
+	f.row_data->get_annotation_subset(got, 0, 60);
 	BOOST_REQUIRE_EQUAL(got.size(), 1u);
 	BOOST_CHECK_EQUAL(got[0]->start_sample(), 50u);
 }
