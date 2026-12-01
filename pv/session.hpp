@@ -20,8 +20,8 @@
 #ifndef PULSEVIEW_PV_SESSION_HPP
 #define PULSEVIEW_PV_SESSION_HPP
 
-#ifdef ENABLE_FLOW
 #include <atomic>
+#ifdef ENABLE_FLOW
 #include <condition_variable>
 #endif
 
@@ -52,6 +52,7 @@
 #include "util.hpp"
 #include "views/viewbase.hpp"
 
+using std::atomic;
 using std::deque;
 using std::function;
 using std::map;
@@ -323,7 +324,7 @@ public Q_SLOTS:
 #endif
 
 private:
-	bool shutting_down_;
+	atomic<bool> shutting_down_;
 
 	DeviceManager &device_manager_;
 	shared_ptr<devices::Device> device_;
@@ -339,7 +340,7 @@ private:
 
 	/// Runs device open/close and acquisitions, see DeviceThread.
 	unique_ptr<DeviceThread> device_thread_;
-	bool device_opening_;
+	shared_ptr<devices::Device> opening_device_;
 	deque< function<void ()> > idle_actions_;
 	QString last_error_;
 

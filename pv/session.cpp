@@ -127,7 +127,6 @@ Session::Session(DeviceManager &device_manager, QString name) :
 	name_(name),
 	capture_state_(Stopped),
 	device_thread_(new DeviceThread()),
-	device_opening_(false),
 	cur_samplerate_(0),
 	data_saved_(true)
 {
@@ -144,9 +143,14 @@ Session::~Session()
 	// wait for the device thread to finish both
 	stop_capture();
 
-	if (device_) {
-		shared_ptr<devices::Device> device = std::move(device_);
-		device_thread_->post([device]() { device->close(); });
+	shared_ptr<devices::Device> device = device_ ?
+		std::move(device_) : std::move(opening_device_);
+	if (device) {
+		device_thread_->post([device]() {
+			if (device->session())
+				device->session()->remove_datafeed_callbacks();
+			device->close();
+		});
 	}
 
 	device_thread_.reset();
@@ -638,7 +642,11 @@ void Session::do_set_device(shared_ptr<devices::Device> device,
 	if (device_) {
 		// Close the previous device on the device thread
 		shared_ptr<devices::Device> prev_device = std::move(device_);
-		device_thread_->post([prev_device]() { prev_device->close(); });
+		device_thread_->post([prev_device]() {
+			if (prev_device->session())
+				prev_device->session()->remove_datafeed_callbacks();
+			prev_device->close();
+		});
 	}
 
 	device_.reset();
@@ -678,10 +686,13 @@ void Session::do_set_device(shared_ptr<devices::Device> device,
 
 	signals_changed();
 
-	device_opening_ = true;
+	opening_device_ = device;
 	device_changed();
 
 	device_thread_->post([this, device, on_ready]() {
+		if (shutting_down_)
+			return;
+
 		QString error;
 		LogCapture log;
 
@@ -691,6 +702,12 @@ void Session::do_set_device(shared_ptr<devices::Device> device,
 			error = e;
 		} catch (const sigrok::Error &e) {
 			error = QString::fromUtf8(e.what());
+		}
+
+		if (shutting_down_) {
+			if (error.isEmpty())
+				device->close();
+			return;
 		}
 
 		if (error.isEmpty())
@@ -709,7 +726,7 @@ void Session::do_set_device(shared_ptr<devices::Device> device,
 void Session::on_device_opened(shared_ptr<devices::Device> device,
 	QString error, function<void (bool)> on_ready)
 {
-	device_opening_ = false;
+	opening_device_.reset();
 
 	if (shutting_down_)
 		return;
@@ -735,7 +752,7 @@ void Session::on_device_opened(shared_ptr<devices::Device> device,
 
 bool Session::device_opening() const
 {
-	return device_opening_;
+	return (bool)opening_device_;
 }
 
 QString Session::last_error() const
@@ -745,7 +762,7 @@ QString Session::last_error() const
 
 void Session::when_idle(function<void ()> fn)
 {
-	if (!device_opening_ && is_idle(get_capture_state()))
+	if (!opening_device_ && is_idle(get_capture_state()))
 		fn();
 	else
 		idle_actions_.push_back(std::move(fn));
@@ -753,7 +770,7 @@ void Session::when_idle(function<void ()> fn)
 
 void Session::run_idle_actions()
 {
-	while (!idle_actions_.empty() && !device_opening_ &&
+	while (!idle_actions_.empty() && !opening_device_ &&
 		is_idle(get_capture_state())) {
 		function<void ()> fn = std::move(idle_actions_.front());
 		idle_actions_.pop_front();
@@ -939,7 +956,7 @@ Session::capture_state Session::get_capture_state() const
 
 void Session::start_capture(function<void (const QString)> error_handler)
 {
-	if (device_opening_ || !is_idle(get_capture_state())) {
+	if (opening_device_ || !is_idle(get_capture_state())) {
 		// Restart once the device is open or the running capture stopped
 		stop_capture();
 		when_idle([this, error_handler]() { start_capture(error_handler); });

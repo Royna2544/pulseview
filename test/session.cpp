@@ -16,11 +16,13 @@
  */
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <deque>
 #include <limits>
 #include <list>
 #include <memory>
+#include <thread>
 #include <vector>
 
 #include <boost/test/unit_test.hpp>
@@ -459,6 +461,33 @@ BOOST_AUTO_TEST_CASE(OpenIsAsynchronous)
 	BOOST_CHECK(!session->device_opening());
 	BOOST_CHECK(session->device() == device);
 	BOOST_CHECK(!session->signalbases().empty());
+}
+
+BOOST_AUTO_TEST_CASE(DestroyedMidOpen)
+{
+	// Destroy right away while the open job is queued or running
+	{
+		Session transient(*device_manager, "transient");
+		transient.set_device(device);
+		BOOST_CHECK(transient.device_opening());
+	}
+	if (device->session())
+		BOOST_CHECK(device->session()->devices().empty());
+
+	// Destroy after the worker thread opened the device, before
+	// on_device_opened() gets to run on the event loop
+	{
+		Session transient(*device_manager, "transient");
+		transient.set_device(device);
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+		BOOST_CHECK(transient.device_opening());
+		BOOST_CHECK(!transient.device());
+	}
+	if (device->session())
+		BOOST_CHECK(device->session()->devices().empty());
+
+	// The device can still be opened and used afterwards
+	BOOST_REQUIRE(open_device());
 }
 
 BOOST_AUTO_TEST_CASE(RunToCompletion)
