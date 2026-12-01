@@ -1503,14 +1503,12 @@ void Session::acquisition_proc(shared_ptr<devices::Device> device,
 	// Optimize memory usage
 	free_unused_memory();
 
+	// Include any logged driver errors when start() or run() failed
+	if (!error.isEmpty() && !log.errors().isEmpty())
+		error = log.errors().join("\n") + "\n\n" + error;
+
 	if (out_of_memory_)
 		error = tr("Out of memory, acquisition stopped.");
-
-	// Drivers may end an acquisition on their own (e.g. after USB errors)
-	// without failing any call; the reason is only in their log output
-	if (!log.errors().isEmpty())
-		error = error.isEmpty() ? log.errors().join("\n") :
-			log.errors().join("\n") + "\n\n" + error;
 
 	QMetaObject::invokeMethod(this, [this, error, error_handler]() {
 		on_acquisition_finished(error, error_handler); }, Qt::QueuedConnection);

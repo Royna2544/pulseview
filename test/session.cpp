@@ -649,6 +649,34 @@ BOOST_AUTO_TEST_CASE(DriverErrorIsReported)
 	BOOST_CHECK(reported == session->last_error());
 }
 
+BOOST_AUTO_TEST_CASE(NonFatalLogErrorDoesNotFailCapture)
+{
+	BOOST_REQUIRE(open_device());
+	configure(10000);
+
+	// Simulate a non-fatal sr_err logged on the device thread mid-capture
+	bool logged = false;
+	QMetaObject::Connection conn = QObject::connect(
+		session.get(), &Session::data_received, session.get(), [&]() {
+			if (!logged) {
+				logged = true;
+				pv::LogCapture::record(true, "non-fatal driver error");
+			}
+		}, Qt::DirectConnection);
+
+	QString reported;
+	session->start_capture([&](const QString msg) { reported = msg; });
+	BOOST_REQUIRE(watch.wait_for([&]() {
+		return Session::is_idle(session->get_capture_state()); }, 10000));
+	QObject::disconnect(conn);
+
+	BOOST_CHECK(logged);
+	BOOST_CHECK_EQUAL(session->get_capture_state(), Session::Stopped);
+	BOOST_CHECK(session->last_error().isEmpty());
+	BOOST_CHECK(reported.isEmpty());
+	BOOST_CHECK_EQUAL(session->get_segment_sample_count(0), 10000u);
+}
+
 BOOST_AUTO_TEST_CASE(RestoreReportsCompletion)
 {
 	// What Session::save_settings() writes for a hardware device, plus one
