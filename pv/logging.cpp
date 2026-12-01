@@ -30,6 +30,7 @@
 #include <libsigrokcxx/libsigrokcxx.hpp>
 
 #include <QApplication>
+#include <QElapsedTimer>
 
 using std::cout;
 using std::endl;
@@ -41,6 +42,9 @@ Logging logging;
 
 const int Logging::MIN_BUFFER_SIZE = 10;
 const int Logging::MAX_BUFFER_SIZE = 50000;
+
+// Time since Logging::init(), shown in front of each log line
+static QElapsedTimer log_timer;
 
 static sr_log_callback prev_sr_log_cb;
 static void *prev_sr_log_cb_data;
@@ -75,6 +79,9 @@ void Logging::init()
 		settings.value(GlobalSettings::Key_Log_BufferSize).toInt());
 
 	buffer_.reserve(buffer_size_);
+
+	if (!log_timer.isValid())
+		log_timer.start();
 
 	qInstallMessageHandler(log_pv);
 	sr_log_callback_get(&prev_sr_log_cb, &prev_sr_log_cb_data);
@@ -141,6 +148,10 @@ void Logging::log(const QString &text, int source)
 	}
 
 out:
+	// Seconds since start-up, e.g. for timing device scans from a saved log
+	if (log_timer.isValid())
+		s = QString("[%1] ").arg(log_timer.elapsed() / 1000.0, 8, 'f', 3) + s;
+
 	buffer_.append(s);
 
 	// If we're tearing down the program, sending out notifications to UI
