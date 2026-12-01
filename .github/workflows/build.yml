@@ -25,12 +25,15 @@ jobs:
       - id: check
         env:
           GH_TOKEN: ${{ github.token }}
-          # Keep in sync with LIBSIGROK_REPO/LIBSIGROK_BRANCH in the build workflow
+          # Keep in sync with LIBSIGROK*_REPO/LIBSIGROK*_BRANCH in the build workflow
           LIBSIGROK_REPO: https://github.com/Royna2544/libsigrok.git
           LIBSIGROK_BRANCH: responsive-acquisition
+          LIBSIGROKDECODE_REPO: https://github.com/Royna2544/libsigrokdecode.git
+          LIBSIGROKDECODE_BRANCH: native-decoders
         run: |
           sr=$(git ls-remote "$LIBSIGROK_REPO" "refs/heads/$LIBSIGROK_BRANCH" | cut -c1-12)
-          want="pulseview=$GITHUB_SHA libsigrok=$sr"
+          srd=$(git ls-remote "$LIBSIGROKDECODE_REPO" "refs/heads/$LIBSIGROKDECODE_BRANCH" | cut -c1-12)
+          want="pulseview=$GITHUB_SHA libsigrok=$sr libsigrokdecode=$srd"
           have=$(gh release view continuous -R "$GITHUB_REPOSITORY" --json body -q .body 2>/dev/null |
             sed -n 's/^<!-- \(.*\) -->$/\1/p')
           echo "release: ${have:-none}, now: $want"
