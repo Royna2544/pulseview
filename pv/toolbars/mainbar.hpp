@@ -30,6 +30,7 @@
 #include <QDoubleSpinBox>
 #include <QMenu>
 #include <QToolBar>
+#include <QTimer>
 #include <QToolButton>
 
 #include <pv/session.hpp>
@@ -132,6 +133,16 @@ private Q_SLOTS:
 
 	void on_config_changed();
 
+	/// Watches the channels' enabled state, see on_channels_changed().
+	void on_signals_changed();
+	void on_channel_enabled_changed();
+	/**
+	 * Updates the sample rates offered after channels were enabled or
+	 * disabled (e.g. fx2lafw allows lower rates with 16-bit samples), and
+	 * moves the sample rate to the highest one offered if it is not.
+	 */
+	void on_channels_changed();
+
 	void on_actionNewView_triggered(QAction* action = nullptr);
 
 	void on_actionOpen_triggered();
@@ -179,6 +190,7 @@ private:
 	pv::widgets::SweepTimingWidget sample_count_;
 	pv::widgets::SweepTimingWidget sample_rate_;
 	bool updating_sample_rate_;
+	QTimer channels_changed_timer_;
 	bool updating_sample_count_;
 
 	bool sample_count_supported_;

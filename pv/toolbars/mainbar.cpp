@@ -292,7 +292,78 @@ MainBar::MainBar(Session &session, QWidget *parent, pv::views::trace::View *view
 	connect(&session, SIGNAL(device_changed()),
 		this, SLOT(on_device_changed()));
 
+	// Channel changes can change the sample rates a device offers
+	channels_changed_timer_.setSingleShot(true);
+	channels_changed_timer_.setInterval(0);
+	connect(&channels_changed_timer_, &QTimer::timeout,
+		this, &MainBar::on_channels_changed);
+	connect(&session_, &Session::signals_changed,
+		this, &MainBar::on_signals_changed);
+	on_signals_changed();
+
 	update_device_list();
+}
+
+void MainBar::on_signals_changed()
+{
+	for (const shared_ptr<data::SignalBase>& base : session_.signalbases())
+		connect(base.get(), &data::SignalBase::enabled_changed,
+			this, &MainBar::on_channel_enabled_changed, Qt::UniqueConnection);
+}
+
+void MainBar::on_channel_enabled_changed()
+{
+	// Coalesce the changes of e.g. a whole channel group
+	channels_changed_timer_.start();
+}
+
+void MainBar::on_channels_changed()
+{
+	const shared_ptr<devices::Device> device = device_selector_.selected_device();
+	if (!device || !session_.device() || session_.device() != device)
+		return;
+	const shared_ptr<sigrok::Device> sr_dev = device->device();
+	if (!sr_dev->config_check(ConfigKey::SAMPLERATE, Capability::LIST))
+		return;
+
+	update_sample_rate_selector();
+
+	// Only a list of discrete rates can exclude the current one
+	vector<uint64_t> rates;
+	uint64_t current = 0;
+	try {
+		Glib::VariantContainerBase gvar_dict = sr_dev->config_list(ConfigKey::SAMPLERATE);
+		GVariant *gvar_list = g_variant_lookup_value(gvar_dict.gobj(),
+			"samplerates", G_VARIANT_TYPE("at"));
+		if (!gvar_list)
+			return;
+		gsize n = 0;
+		const uint64_t *elements = (const uint64_t *)g_variant_get_fixed_array(
+			gvar_list, &n, sizeof(uint64_t));
+		rates.assign(elements, elements + n);
+		g_variant_unref(gvar_list);
+		current = Glib::VariantBase::cast_dynamic<Glib::Variant<guint64>>(
+			sr_dev->config_get(ConfigKey::SAMPLERATE)).get();
+	} catch (Error& error) {
+		return;
+	}
+	if (rates.empty() || std::find(rates.begin(), rates.end(), current) != rates.end())
+		return;
+
+	// The highest offered rate below the current one, else the lowest
+	uint64_t rate = rates.front();
+	for (const uint64_t r : rates)
+		if (r <= current)
+			rate = max(rate, r);
+	try {
+		sr_dev->config_set(ConfigKey::SAMPLERATE,
+			Glib::Variant<guint64>::create(rate));
+	} catch (Error& error) {
+		qDebug() << tr("Failed to configure samplerate:") << error.what();
+		return;
+	}
+	update_sample_rate_selector_value();
+	update_sample_count_selector();
 }
 
 void MainBar::update_device_list()
