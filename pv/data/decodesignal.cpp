@@ -179,13 +179,21 @@ void DecodeSignal::stop_decode_threads()
 		decode_interrupt_ = true;
 		notify_decode_input();
 
+#ifdef SRD_HAVE_SESSION_ABORT
 		// Abort the chunk the decoders are working on, rather than
-		// waiting for them to process it
+		// waiting for them to process it. srd_session_abort() is safe
+		// while the decode thread is in srd_session_send(); the session
+		// gets reset by reset_decode() after the join.
 		{
 			lock_guard<recursive_mutex> lock(srd_session_mutex_);
 			if (srd_session_)
-				srd_session_terminate_reset(srd_session_);
+				srd_session_abort(srd_session_);
 		}
+#endif
+		// Without srd_session_abort(), the decode thread stops after the
+		// current chunk. srd_session_terminate_reset() must not run while
+		// it is in srd_session_send(): it resets the mutex and conditions
+		// the send waits on.
 
 		decode_thread_.join();
 	}
