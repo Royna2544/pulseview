@@ -113,7 +113,7 @@ QString Logging::get_log() const
 	return buffer_.join("<br />\n");
 }
 
-void Logging::log(const QString &text, int source)
+void Logging::log(const QString &raw_text, int source)
 {
 	lock_guard<mutex> log_lock(log_mutex_);
 
@@ -121,6 +121,10 @@ void Logging::log(const QString &text, int source)
 		buffer_.removeFirst();
 
 	QString s;
+
+	// The log view shows HTML; values like libsigrok's "<[uint64 ...]>"
+	// must not be taken for tags
+	const QString text = raw_text.toHtmlEscaped();
 
 	if (text.contains("warning", Qt::CaseInsensitive)) {
 		s = QString("<font color=\"darkorange\">%1</font>").arg(text);
