@@ -581,15 +581,50 @@ void LogicSegment::get_surrounding_edges(vector<EdgePair> &dest,
 		return;
 
 	// Only scan a window around origin_sample if a search radius is given
-	const uint64_t start = (search_radius > 0 && origin_sample > search_radius) ?
+	uint64_t start = (search_radius > 0 && origin_sample > search_radius) ?
 		(origin_sample - search_radius) : 0;
 	const uint64_t end = (search_radius > 0) ?
 		min(origin_sample + search_radius, sample_count) : sample_count;
 
 	vector<EdgePair> edges;
+	uint64_t left_end = origin_sample;
 
-	// Get all edges to the left of origin_sample
-	get_subsampled_edges(edges, start, origin_sample, min_length, sig_index, false);
+	// At full resolution, narrow [start, origin_sample] down to the last
+	// block containing a change instead of collecting every edge from start
+	if (min_length <= 1.0f && origin_sample > start) {
+		const uint64_t Window = 256;
+		uint64_t bad = (origin_sample - start > Window) ?
+			(origin_sample - Window) : start;
+
+		get_subsampled_edges(edges, bad, origin_sample + 1, 1.0f, sig_index, true);
+		if (!edges.empty()) {
+			start = bad;
+		} else if (bad == start) {
+			return;
+		} else {
+			edges.clear();
+			get_subsampled_edges(edges, start, bad + 1, 1.0f, sig_index, true);
+			if (edges.empty())
+				return;
+
+			uint64_t good = max(start, (uint64_t)edges.front().first - 1);
+			while (bad - good > Window) {
+				const uint64_t mid = good + (bad - good) / 2;
+				edges.clear();
+				get_subsampled_edges(edges, mid, bad + 1, 1.0f, sig_index, true);
+				if (!edges.empty())
+					good = max(mid, (uint64_t)edges.front().first - 1);
+				else
+					bad = mid;
+			}
+			start = good;
+			left_end = bad;
+		}
+		edges.clear();
+	}
+
+	// Get edges in the narrowed range to the left of origin_sample
+	get_subsampled_edges(edges, start, left_end, min_length, sig_index, false);
 
 	// If we don't specify "first only", the first and last edge are the states
 	// at samples start and origin_sample. If only those exist, there are no edges

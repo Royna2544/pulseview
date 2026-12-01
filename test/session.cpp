@@ -1046,9 +1046,20 @@ BOOST_AUTO_TEST_CASE(HoverAndOverview)
 		<< hover_us << " us (" << n << " samples)");
 	settings.setValue(GlobalSettings::Key_View_HoverMeasurements, true);
 
-	// Minimap: visible by default, follows the setting
+	// Minimap: visible by default, follows the setting; also verify that
+	// hovering while zoomed out over the whole capture does not scan all edges
 	view->zoom_fit(false);
 	watch.wait_for([]() { return false; }, 100);
+	const QPoint far_pos(viewport->width() * 3 / 4, d0->get_visual_y());
+	QMouseEvent far_move(QEvent::MouseMove, QPointF(far_pos),
+		QPointF(viewport->mapToGlobal(far_pos)),
+		Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+	QApplication::sendEvent(viewport, &far_move);
+	const qint64 zoomed_out_hover_us = paint_us(viewport);
+	BOOST_TEST_MESSAGE("HoverAndOverview: zoomed-out viewport paint with hover "
+		<< zoomed_out_hover_us << " us (" << n << " samples)");
+	BOOST_CHECK(zoomed_out_hover_us < 20000);
+
 	QWidget *minimap = find_child("::OverviewMinimap");
 	BOOST_REQUIRE(minimap);
 	BOOST_CHECK(minimap->isVisible());

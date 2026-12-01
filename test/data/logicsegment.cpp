@@ -20,22 +20,81 @@
 #include <extdef.h>
 
 #include <cstdint>
+#include <memory>
+#include <random>
+#include <vector>
 
 #include <boost/test/unit_test.hpp>
 
+#include <pv/data/logic.hpp>
 #include <pv/data/logicsegment.hpp>
 
-#if 0
+using pv::data::Logic;
 using pv::data::LogicSegment;
+using std::make_shared;
+using std::shared_ptr;
 using std::vector;
-#endif
 
-// Dummy, remove again when unit tests are fixed.
-BOOST_AUTO_TEST_SUITE(DummyTestSuite)
-BOOST_AUTO_TEST_CASE(DummyTestCase)
+BOOST_AUTO_TEST_SUITE(LogicSegmentSuite)
+
+BOOST_AUTO_TEST_CASE(SurroundingEdgesMatchesScan)
 {
-	BOOST_CHECK_EQUAL(1, 1);
+	Logic logic(1);
+	shared_ptr<LogicSegment> seg = make_shared<LogicSegment>(logic, 0, 1, 1000000);
+	logic.push_segment(seg);
+
+	// Mix dense random toggles, long constant runs and single-sample pulses
+	const uint64_t N = 100000;
+	vector<uint8_t> data(N, 0);
+	std::mt19937 rng(42);
+	for (uint64_t i = 0; i < 20000; i++)
+		data[i] = rng() & 1;
+	// [20000, 60000) stays 0 except one single-sample pulse at 40000
+	data[40000] = 1;
+	// [60000, 80000) stays 1
+	for (uint64_t i = 60000; i < 80000; i++)
+		data[i] = 1;
+	// [80000, 100000) toggles every sample
+	for (uint64_t i = 80000; i < N; i++)
+		data[i] = i & 1;
+	seg->append_payload(data.data(), data.size());
+
+	auto reference = [&](uint64_t origin, uint64_t radius) {
+		vector<LogicSegment::EdgePair> out, edges;
+		const uint64_t start = (radius > 0 && origin > radius) ? (origin - radius) : 0;
+		const uint64_t end = (radius > 0) ? std::min(origin + radius, N) : N;
+		seg->get_subsampled_edges(edges, start, origin, 1.0f, 0, false);
+		if (edges.size() <= 2)
+			return out;
+		edges.pop_back();
+		out.push_back(edges.back());
+		edges.clear();
+		seg->get_subsampled_edges(edges, origin, end, 1.0f, 0, true);
+		if (!edges.empty())
+			out.push_back(edges.front());
+		return out;
+	};
+
+	const uint64_t probe_points[] = {
+		0, 1, 2, 15, 16, 17, 255, 256, 257, 19999, 20000, 20001,
+		35000, 39999, 40000, 40001, 59999, 60000, 60001, 79999,
+		80000, 99743, 99744, 99998, 99999
+	};
+	for (uint64_t origin : probe_points) {
+		for (uint64_t radius : { uint64_t(0), uint64_t(500), N }) {
+			vector<LogicSegment::EdgePair> got;
+			seg->get_surrounding_edges(got, origin, 1.0f, 0, radius);
+			BOOST_REQUIRE(got == reference(origin, radius));
+		}
+	}
+	for (int q = 0; q < 200; q++) {
+		const uint64_t origin = rng() % N;
+		vector<LogicSegment::EdgePair> got;
+		seg->get_surrounding_edges(got, origin, 1.0f, 0, N);
+		BOOST_REQUIRE(got == reference(origin, N));
+	}
 }
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #if 0

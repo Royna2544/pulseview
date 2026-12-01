@@ -351,9 +351,9 @@ void Viewport::paint_hover_measurement(QPainter &p)
 	const int sig_index = hovered_sig->base()->logic_bit_index();
 
 	// Search within ~2x visible width (at least 100k samples) to stay snappy on huge captures
-	const uint64_t visible_samples = static_cast<uint64_t>(
-		max(1.0, view_.scale() * width() * samplerate * 2.0));
-	const uint64_t search_radius = min(sample_count, max<uint64_t>(100000ULL, visible_samples));
+	const double visible_samples = view_.scale() * width() * samplerate * 2.0;
+	const uint64_t search_radius = static_cast<uint64_t>(
+		min(static_cast<double>(sample_count), max(100000.0, visible_samples)));
 
 	vector<pv::data::LogicSegment::EdgePair> edges;
 	segment->get_surrounding_edges(edges, sample_idx, 1.0f, sig_index, search_radius);
