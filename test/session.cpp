@@ -28,7 +28,9 @@
 #include <boost/test/unit_test.hpp>
 
 #include <QApplication>
+#include <QDir>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QImage>
 #include <QMouseEvent>
 #include <QSettings>
@@ -708,8 +710,47 @@ struct DecodeFixture : public SessionFixture
 	DecodeFixture()
 	{
 		static bool srd_ready = false;
+		static QTemporaryDir extra_pd_dir;
 		if (!srd_ready) {
-			BOOST_REQUIRE(srd_init(nullptr) == SRD_OK);
+			BOOST_REQUIRE(extra_pd_dir.isValid());
+			const QString pd_dir = extra_pd_dir.filePath("fail_after_ann");
+			BOOST_REQUIRE(QDir().mkpath(pd_dir));
+
+			QFile init_py(pd_dir + "/__init__.py");
+			BOOST_REQUIRE(init_py.open(QIODevice::WriteOnly));
+			init_py.write("from .pd import Decoder\n");
+			init_py.close();
+
+			QFile pd_py(pd_dir + "/pd.py");
+			BOOST_REQUIRE(pd_py.open(QIODevice::WriteOnly));
+			pd_py.write(
+				"import sigrokdecode as srd\n"
+				"class Decoder(srd.Decoder):\n"
+				"    api_version = 3\n"
+				"    id = 'fail_after_ann'\n"
+				"    name = 'FailAfterAnn'\n"
+				"    longname = 'Fail After Annotation'\n"
+				"    desc = 'Emits an annotation then raises an error.'\n"
+				"    license = 'gplv2+'\n"
+				"    inputs = ['logic']\n"
+				"    outputs = []\n"
+				"    tags = ['Util']\n"
+				"    channels = ({'id': 'd0', 'name': 'D0', 'desc': 'D0'},)\n"
+				"    annotations = (('a', 'A'),)\n"
+				"    def reset(self):\n"
+				"        pass\n"
+				"    def start(self):\n"
+				"        self.out_ann = self.register(srd.OUTPUT_ANN)\n"
+				"    def decode(self):\n"
+				"        self.wait({0: 'e'})\n"
+				"        s0 = self.samplenum\n"
+				"        self.wait({0: 'e'})\n"
+				"        self.put(s0, self.samplenum, self.out_ann, [0, ['ok']])\n"
+				"        self.wait({0: 'e'})\n"
+				"        raise RuntimeError('boom')\n");
+			pd_py.close();
+
+			BOOST_REQUIRE(srd_init(extra_pd_dir.path().toUtf8().constData()) == SRD_OK);
 			srd_decoder_load_all();
 			srd_ready = true;
 		}
@@ -833,6 +874,37 @@ BOOST_AUTO_TEST_CASE(QueriesWhileDecoding)
 		<< max_query_ns / 1000 << " us, mean " << total_query_ns / std::max<int64_t>(queries, 1)
 		<< " ns, " << slow << " over 1 ms");
 	BOOST_CHECK(ds->get_error_message().isEmpty());
+}
+
+BOOST_AUTO_TEST_CASE(ErrorPreservesAnnotations)
+{
+	if (device->hardware_device()->driver()->name() != "demo")
+		return;
+
+	capture_random(10000);
+
+	const srd_decoder *dec = srd_decoder_get_by_id("fail_after_ann");
+	BOOST_REQUIRE(dec);
+
+	shared_ptr<pv::data::DecodeSignal> ds = session->add_decode_signal();
+	ds->stack_decoder(dec, false);
+
+	for (auto& sb : session->signalbases())
+		if (sb->type() == pv::data::SignalBase::LogicChannel) {
+			ds->assign_signal(0, sb);
+			break;
+		}
+
+	ds->begin_decode();
+	BOOST_REQUIRE(watch.wait_for([&]() {
+		return !ds->get_error_message().isEmpty(); }, 10000));
+
+	uint64_t annotations = 0;
+	for (const pv::data::decode::Row* row : ds->get_rows())
+		annotations += ds->get_annotation_count(row, 0);
+	BOOST_TEST_MESSAGE("ErrorPreservesAnnotations: " << annotations
+		<< " annotations kept before error: " << ds->get_error_message().toStdString());
+	BOOST_CHECK_EQUAL(annotations, 1u);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

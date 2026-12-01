@@ -1416,21 +1416,24 @@ void DecodeSignal::decode_data(
 		uint8_t* chunk = new uint8_t[data_size];
 		input_segment->get_samples(i, chunk_end, chunk);
 
-		if (srd_session_send(srd_session_, i, chunk_end, chunk,
-				data_size, unit_size) != SRD_OK) {
-			// The send fails when stop_decode_threads() aborted it
-			if (!decode_interrupt_)
-				set_error_message(tr("Decoder reported an error"));
-			decode_interrupt_ = true;
-		}
+		const bool ok = srd_session_send(srd_session_, i, chunk_end, chunk,
+			data_size, unit_size) == SRD_OK;
 
 		delete[] chunk;
 
-		// An aborted chunk's annotations are dropped with the segments
+		// An aborted chunk's annotations are dropped with the segments;
+		// a decoder error keeps the annotations emitted before it failed
 		if (decode_interrupt_)
 			pending_annotations_.clear();
 		else
 			flush_pending_annotations();
+
+		if (!ok) {
+			// The send also fails when stop_decode_threads() aborted it
+			if (!decode_interrupt_)
+				set_error_message(tr("Decoder reported an error"));
+			decode_interrupt_ = true;
+		}
 
 		{
 			lock_guard<mutex> lock(output_mutex_);
