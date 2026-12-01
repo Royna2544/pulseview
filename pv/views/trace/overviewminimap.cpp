@@ -266,7 +266,11 @@ void OverviewMinimap::mousePressEvent(QMouseEvent *event)
 	double vx0 = 0.0, vx1 = 0.0;
 	viewport_pixel_span(t_min, t_max, vx0, vx1);
 
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
 	const double x = event->position().x();
+#else
+	const double x = event->x();
+#endif
 	const double vp_start = view_.offset().convert_to<double>();
 	const double vp_w = max(1, view_.viewport() ? view_.viewport()->width() : width());
 	const double vp_span = vp_w * view_.scale();
@@ -300,7 +304,11 @@ void OverviewMinimap::mouseMoveEvent(QMouseEvent *event)
 	if (!time_bounds(t_min, t_max))
 		return;
 
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
 	const double x = event->position().x();
+#else
+	const double x = event->x();
+#endif
 	const double vp_w = max(1, view_.viewport() ? view_.viewport()->width() : width());
 
 	if (drag_mode_ == DragMode::None) {
@@ -358,7 +366,11 @@ void OverviewMinimap::wheelEvent(QWheelEvent *event)
 		return;
 
 	const double vp_w = max(1, view_.viewport() ? view_.viewport()->width() : width());
+#if QT_VERSION >= QT_VERSION_CHECK(5, 14, 0)
 	const double focus_t = x_to_time(event->position().x(), t_min, t_max);
+#else
+	const double focus_t = x_to_time(event->x(), t_min, t_max);
+#endif
 	const double focus_px = (focus_t - view_.offset().convert_to<double>()) /
 		view_.scale();
 	view_.zoom(delta / 120.0, max(0.0, min(vp_w, focus_px)));
