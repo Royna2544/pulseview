@@ -35,6 +35,7 @@
 #include <pv/data/decode/row.hpp>
 #include <pv/data/decode/rowdata.hpp>
 #include <pv/data/signalbase.hpp>
+#include <pv/notifier.hpp>
 #include <pv/util.hpp>
 
 using std::atomic;
@@ -228,12 +229,6 @@ private:
 		const shared_ptr<const LogicSegment> input_segment);
 	void decode_proc();
 
-	void notify_decode_input();
-	/// Waits for a notification newer than seen, or an interrupt.
-	void wait_decode_input(uint64_t &seen);
-	void notify_logic_mux();
-	void wait_logic_mux(uint64_t &seen);
-
 	void stop_decode_threads();
 
 	void start_srd_session();
@@ -302,21 +297,16 @@ private:
 	deque<DecodeSegment> segments_;
 	uint32_t current_segment_id_;
 
-	mutable mutex input_mutex_, output_mutex_, decode_pause_mutex_, logic_mux_mutex_;
+	mutable mutex output_mutex_, decode_pause_mutex_;
 
 	/// Serializes creating, terminating and destroying srd_session_.
 	/// srd_session_send() is called without it, so that it can be aborted.
 	mutable recursive_mutex srd_session_mutex_;
-	mutable condition_variable decode_input_cond_, decode_pause_cond_,
-		logic_mux_cond_;
+	mutable condition_variable decode_pause_cond_;
 
 	std::thread decode_thread_, logic_mux_thread_;
 	atomic<bool> decode_interrupt_, logic_mux_interrupt_;
-
-	// Incremented under input_mutex_ / logic_mux_mutex_ on every
-	// notification, so that a waiting thread cannot miss one that is sent
-	// between checking for work and starting to wait
-	uint64_t decode_input_gen_, logic_mux_gen_;
+	Notifier decode_input_, logic_mux_;
 
 	atomic<bool> decode_paused_;
 
