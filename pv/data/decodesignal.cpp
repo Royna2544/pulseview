@@ -1188,11 +1188,17 @@ void DecodeSignal::mux_logic_samples(uint32_t segment_id, const int64_t start, c
 	if (end <= start)
 		return;
 
-	// Fetch the channel segments and their data
+	const int64_t count = end - start;
+
+	// Fetch the samples of each distinct channel segment once
 	vector<shared_ptr<const LogicSegment> > segments;
-	vector<const uint8_t*> signal_data;
-	vector<uint8_t> signal_in_bytepos;
-	vector<uint8_t> signal_in_bitpos;
+	vector< unique_ptr<uint8_t[]> > segment_data;
+	vector<unsigned int> segment_unit_size;
+
+	// Per assigned channel: segment index, byte and bit position
+	vector<size_t> signal_segment;
+	vector<unsigned int> signal_in_bytepos;
+	vector<unsigned int> signal_in_bitpos;
 
 	for (decode::DecodeChannel& ch : channels_)
 		if (ch.assigned_signal) {
@@ -1211,13 +1217,19 @@ void DecodeSignal::mux_logic_samples(uint32_t segment_id, const int64_t start, c
 			if (!segment)
 				return;
 
-			segments.push_back(segment);
-
-			uint8_t* data = new uint8_t[(end - start) * segment->unit_size()];
-			segment->get_samples(start, end, data);
-			signal_data.push_back(data);
+			size_t idx = 0;
+			while (idx < segments.size() && segments[idx] != segment)
+				idx++;
+			if (idx == segments.size()) {
+				const unsigned int unit_size = segment->unit_size();
+				segment_data.emplace_back(new uint8_t[count * unit_size]);
+				segment->get_samples(start, end, segment_data.back().get());
+				segments.push_back(segment);
+				segment_unit_size.push_back(unit_size);
+			}
 
 			const int bitpos = ch.assigned_signal->logic_bit_index();
+			signal_segment.push_back(idx);
 			signal_in_bytepos.push_back(bitpos / 8);
 			signal_in_bitpos.push_back(bitpos % 8);
 		}
@@ -1233,42 +1245,54 @@ void DecodeSignal::mux_logic_samples(uint32_t segment_id, const int64_t start, c
 		return;
 	}
 
-	// Perform the muxing of signal data into the output data
-	uint8_t* output = new uint8_t[(end - start) * output_segment->unit_size()];
-	unsigned int signal_count = signal_data.size();
+	// Perform the muxing of signal data into the output data. Channel i
+	// goes to bit i of the output sample.
+	const unsigned int out_unit_size = output_segment->unit_size();
+	const unsigned int signal_count = signal_segment.size();
+	unique_ptr<uint8_t[]> output(new uint8_t[count * out_unit_size]());
 
-	for (int64_t sample_cnt = 0; !logic_mux_interrupt_ && (sample_cnt < (end - start));
-		sample_cnt++) {
+	// Check for interruption this often
+	const int64_t InterruptCheckSamples = 65536;
 
-		int bitpos = 0;
-		uint8_t bytepos = 0;
+	if (segments.size() == 1 && segment_unit_size[0] == 1 && out_unit_size == 1) {
+		// Byte-wide input and output: translate each input byte through a
+		// table of the output byte it muxes to
+		uint8_t lut[256];
+		for (unsigned int in = 0; in < 256; in++) {
+			uint8_t out = 0;
+			for (unsigned int i = 0; i < signal_count; i++)
+				out |= ((in >> signal_in_bitpos[i]) & 1) << i;
+			lut[in] = out;
+		}
 
-		const int out_sample_pos = sample_cnt * output_segment->unit_size();
-		for (unsigned int i = 0; i < output_segment->unit_size(); i++)
-			output[out_sample_pos + i] = 0;
+		const uint8_t* in = segment_data[0].get();
+		uint8_t* out = output.get();
+		for (int64_t pos = 0; pos < count && !logic_mux_interrupt_;
+			pos += InterruptCheckSamples) {
+			const int64_t n = min(count - pos, InterruptCheckSamples);
+			for (int64_t k = pos; k < pos + n; k++)
+				out[k] = lut[in[k]];
+		}
+	} else {
+		for (int64_t sample_cnt = 0; sample_cnt < count; sample_cnt++) {
+			if ((sample_cnt % InterruptCheckSamples) == 0 && logic_mux_interrupt_)
+				break;
 
-		for (unsigned int i = 0; i < signal_count; i++) {
-			const int in_sample_pos = sample_cnt * segments[i]->unit_size();
-			const uint8_t in_sample = 1 &
-				((signal_data[i][in_sample_pos + signal_in_bytepos[i]]) >> (signal_in_bitpos[i]));
+			uint8_t* out_sample = output.get() + sample_cnt * out_unit_size;
 
-			const uint8_t out_sample = output[out_sample_pos + bytepos];
+			for (unsigned int i = 0; i < signal_count; i++) {
+				const size_t seg = signal_segment[i];
+				const uint8_t* in_sample = segment_data[seg].get() +
+					sample_cnt * segment_unit_size[seg];
+				const uint8_t bit = 1 &
+					(in_sample[signal_in_bytepos[i]] >> signal_in_bitpos[i]);
 
-			output[out_sample_pos + bytepos] = out_sample | (in_sample << bitpos);
-
-			bitpos++;
-			if (bitpos > 7) {
-				bitpos = 0;
-				bytepos++;
+				out_sample[i / 8] |= bit << (i % 8);
 			}
 		}
 	}
 
-	output_segment->append_payload(output, (end - start) * output_segment->unit_size());
-	delete[] output;
-
-	for (const uint8_t* data : signal_data)
-		delete[] data;
+	output_segment->append_payload(output.get(), count * out_unit_size);
 }
 
 void DecodeSignal::logic_mux_proc()
