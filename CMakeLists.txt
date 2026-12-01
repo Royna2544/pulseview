@@ -392,6 +392,7 @@ set(pulseview_SOURCES
 	pv/views/trace/viewitem.cpp
 	pv/views/trace/viewitemowner.cpp
 	pv/views/trace/viewitempaintparams.cpp
+	pv/views/trace/overviewminimap.cpp
 	pv/views/trace/viewport.cpp
 	pv/views/trace/viewwidget.cpp
 	pv/views/viewbase.cpp

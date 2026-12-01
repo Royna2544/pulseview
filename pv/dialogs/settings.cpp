@@ -332,6 +332,14 @@ QWidget *Settings::get_view_settings_form(QWidget *parent) const
 		SLOT(on_view_allowVerticalDragging_changed(int)));
 	trace_view_layout->addRow(tr("Allow &vertical dragging in the view area"), cb);
 
+	cb = create_checkbox(GlobalSettings::Key_View_HoverMeasurements,
+		SLOT(on_view_hoverMeasurements_changed(int)));
+	trace_view_layout->addRow(tr("Show &frequency, period and duty cycle when hovering over logic pulses"), cb);
+
+	cb = create_checkbox(GlobalSettings::Key_View_ShowOverviewMinimap,
+		SLOT(on_view_showOverviewMinimap_changed(int)));
+	trace_view_layout->addRow(tr("Show the capture &overview below the traces"), cb);
+
 	cb = create_checkbox(GlobalSettings::Key_View_ShowSamplingPoints,
 		SLOT(on_view_showSamplingPoints_changed(int)));
 	trace_view_layout->addRow(tr("Show data &sampling points"), cb);
@@ -756,6 +764,18 @@ void Settings::on_view_allowVerticalDragging_changed(int state)
 {
 	GlobalSettings settings;
 	settings.setValue(GlobalSettings::Key_View_AllowVerticalDragging, state ? true : false);
+}
+
+void Settings::on_view_hoverMeasurements_changed(int state)
+{
+	GlobalSettings settings;
+	settings.setValue(GlobalSettings::Key_View_HoverMeasurements, state ? true : false);
+}
+
+void Settings::on_view_showOverviewMinimap_changed(int state)
+{
+	GlobalSettings settings;
+	settings.setValue(GlobalSettings::Key_View_ShowOverviewMinimap, state ? true : false);
 }
 
 void Settings::on_view_showSamplingPoints_changed(int state)

@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <deque>
+#include <limits>
 #include <list>
 #include <memory>
 #include <vector>
@@ -26,6 +27,8 @@
 
 #include <QApplication>
 #include <QElapsedTimer>
+#include <QImage>
+#include <QMouseEvent>
 #include <QSettings>
 #include <QTemporaryDir>
 #include <QTemporaryFile>
@@ -38,6 +41,7 @@
 #include <libsigrokcxx/libsigrokcxx.hpp>
 
 #include "pv/devicemanager.hpp"
+#include "pv/globalsettings.hpp"
 #include "pv/data/analog.hpp"
 #include "pv/data/analogsegment.hpp"
 #include "pv/data/logic.hpp"
@@ -54,6 +58,7 @@
 #ifdef ENABLE_DECODE
 #include "pv/data/decodesignal.hpp"
 #include "pv/data/decode/row.hpp"
+#include "pv/views/trace/logicsignal.hpp"
 #include "pv/views/trace/view.hpp"
 #endif
 
@@ -802,6 +807,107 @@ BOOST_AUTO_TEST_CASE(PaintCost)
 	measure("logic+analog+SPI, zoom fit");
 	view->zoom(20);
 	measure("logic+analog+SPI, zoomed in");
+
+	view->hide();
+	session->deregister_view(view);
+	view.reset();
+}
+
+/*
+ * Hover measurements and the overview minimap (from PulseView2): the hover
+ * HUD is drawn when the mouse is over a logic trace, both can be turned off
+ * in the settings, and their paint cost. Set PV_TEST_SHOT_DIR to save
+ * screenshots.
+ */
+BOOST_AUTO_TEST_CASE(HoverAndOverview)
+{
+	using pv::GlobalSettings;
+	using pv::views::trace::LogicSignal;
+
+	if (device->hardware_device()->driver()->name() != "demo")
+		return;
+
+	GlobalSettings settings;
+	settings.setValue(GlobalSettings::Key_View_HoverMeasurements, true);
+	settings.setValue(GlobalSettings::Key_View_ShowOverviewMinimap, true);
+
+	auto view = make_shared<pv::views::trace::View>(*session, true, nullptr);
+	session->register_view(view);
+	view->resize(1600, 900);
+	view->show();
+
+	const char *env_n = getenv("PV_TEST_RENDER_SAMPLES");
+	const uint64_t n = (env_n && *env_n) ? strtoull(env_n, nullptr, 0) : 10000000;
+	capture_random(n);
+	watch.wait_for([]() { return false; }, 200);
+
+	auto find_child = [&](const char *cls) -> QWidget* {
+		for (QWidget *w : view->findChildren<QWidget*>())
+			if (QString(w->metaObject()->className()).endsWith(cls))
+				return w;
+		return nullptr;
+	};
+	QWidget *viewport = find_child("::Viewport");
+	BOOST_REQUIRE(viewport);
+	// The first logic channel (analog signals are LogicSignals too)
+	shared_ptr<LogicSignal> d0;
+	for (const shared_ptr<LogicSignal> &sig : view->list_by_type<LogicSignal>())
+		if (sig->base()->name() == "D0")
+			d0 = sig;
+	BOOST_REQUIRE(d0);
+
+	const char *shot_dir = getenv("PV_TEST_SHOT_DIR");
+	auto shot = [&](QWidget *w, const char *name) {
+		const QImage img = w->grab().toImage();
+		if (shot_dir && *shot_dir)
+			img.save(QString("%1/%2.png").arg(shot_dir, name));
+		return img;
+	};
+	auto paint_us = [&](QWidget *w) {
+		qint64 best = std::numeric_limits<qint64>::max();
+		for (int i = 0; i < 5; i++) {
+			QElapsedTimer t;
+			t.start();
+			w->grab();
+			best = std::min(best, t.nsecsElapsed());
+		}
+		return best / 1000;
+	};
+
+	// Zoom in so that single pulses are a few pixels wide, then hover over
+	// the middle of the first logic trace
+	view->zoom_fit(false);
+	view->zoom(30);
+	watch.wait_for([]() { return false; }, 100);
+	const QPoint pos(viewport->width() / 2, d0->get_visual_y());
+	QMouseEvent move(QEvent::MouseMove, QPointF(pos), QPointF(viewport->mapToGlobal(pos)),
+		Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+	QApplication::sendEvent(viewport, &move);
+
+	const QImage with_hover = shot(viewport, "hover-on");
+	const qint64 hover_us = paint_us(viewport);
+	settings.setValue(GlobalSettings::Key_View_HoverMeasurements, false);
+	const QImage without_hover = shot(viewport, "hover-off");
+	const qint64 plain_us = paint_us(viewport);
+	BOOST_CHECK(with_hover != without_hover);
+	BOOST_TEST_MESSAGE("HoverAndOverview: viewport paint " << plain_us << " us, with hover "
+		<< hover_us << " us (" << n << " samples)");
+	settings.setValue(GlobalSettings::Key_View_HoverMeasurements, true);
+
+	// Minimap: visible by default, follows the setting
+	view->zoom_fit(false);
+	watch.wait_for([]() { return false; }, 100);
+	QWidget *minimap = find_child("::OverviewMinimap");
+	BOOST_REQUIRE(minimap);
+	BOOST_CHECK(minimap->isVisible());
+	shot(view.get(), "view-with-overview");
+	const qint64 minimap_us = paint_us(minimap);
+	BOOST_TEST_MESSAGE("HoverAndOverview: overview paint " << minimap_us << " us at "
+		<< minimap->width() << "x" << minimap->height());
+	settings.setValue(GlobalSettings::Key_View_ShowOverviewMinimap, false);
+	BOOST_CHECK(!minimap->isVisible());
+	settings.setValue(GlobalSettings::Key_View_ShowOverviewMinimap, true);
+	BOOST_CHECK(minimap->isVisible());
 
 	view->hide();
 	session->deregister_view(view);

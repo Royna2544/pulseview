@@ -115,8 +115,15 @@ public:
 		uint64_t start, uint64_t end,
 		float min_length, int sig_index, bool first_change_only = false);
 
+	/**
+	 * Gets the edges immediately before and after the given sample.
+	 * @param[in] search_radius If non-zero, only searches within this many
+	 * samples around origin_sample, so that callers on every mouse move
+	 * do not scan from sample 0 on large captures.
+	 */
 	void get_surrounding_edges(vector<EdgePair> &dest,
-		uint64_t origin_sample, float min_length, int sig_index);
+		uint64_t origin_sample, float min_length, int sig_index,
+		uint64_t search_radius = 0);
 
 private:
 	uint64_t unpack_sample(const uint8_t *ptr) const;

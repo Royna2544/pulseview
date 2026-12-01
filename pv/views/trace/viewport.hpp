@@ -101,6 +101,17 @@ private:
 
 	void wheelEvent(QWheelEvent *event);
 
+	void leaveEvent(QEvent *event);
+
+	/// Pixel position of a time in the view.
+	double time_to_x(const pv::util::Timestamp& t) const;
+
+	/**
+	 * Draws the frequency, period, pulse width and duty cycle of the logic
+	 * pulse under the mouse cursor (from PulseView2).
+	 */
+	void paint_hover_measurement(QPainter &p);
+
 	void on_setting_changed(const QString &key, const QVariant &value);
 
 private:
@@ -111,6 +122,10 @@ private:
 	double pinch_offset0_;
 	double pinch_offset1_;
 	bool pinch_zoom_active_;
+
+	QPoint hover_pos_;
+	bool hover_active_;
+	bool hover_measurements_enabled_;
 };
 
 } // namespace trace

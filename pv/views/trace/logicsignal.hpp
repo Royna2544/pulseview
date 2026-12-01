@@ -105,13 +105,14 @@ public:
 	 */
 	virtual vector<data::LogicSegment::EdgePair> get_nearest_level_changes(uint64_t sample_pos);
 
+	/// The segment shown by this signal (used by hover measurements and the overview).
+	shared_ptr<pv::data::LogicSegment> get_logic_segment_to_paint() const;
+
 protected:
 	void paint_caps(QPainter &p, QLineF *const lines,
 		vector< pair<int64_t, bool> > &edges,
 		bool level, double samples_per_pixel, double pixels_offset,
 		float x_offset, float y_offset);
-
-	shared_ptr<pv::data::LogicSegment> get_logic_segment_to_paint() const;
 
 	void init_trigger_actions(QWidget *parent);
 

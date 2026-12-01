@@ -397,8 +397,14 @@ shared_ptr<pv::data::LogicSegment> LogicSignal::get_logic_segment_to_paint() con
 {
 	shared_ptr<pv::data::LogicSegment> segment;
 
+	// AnalogSignal also derives from LogicSignal; without conversion it has
+	// no logic data (fix from PulseView2)
+	const shared_ptr<pv::data::Logic> logic = base_->logic_data();
+	if (!logic)
+		return segment;
+
 	const deque< shared_ptr<pv::data::LogicSegment> > &segments =
-		base_->logic_data()->logic_segments();
+		logic->logic_segments();
 
 	if (!segments.empty()) {
 		if (segment_display_mode_ == ShowLastSegmentOnly)
