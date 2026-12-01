@@ -53,6 +53,7 @@
 #include "pv/data/mathsignal.hpp"
 #include "pv/data/signalbase.hpp"
 #include "pv/devices/hardwaredevice.hpp"
+#include "pv/devices/inputfile.hpp"
 #include "pv/devices/sessionfile.hpp"
 #include "pv/logging.hpp"
 #include "pv/dialogs/storeprogress.hpp"
@@ -604,6 +605,56 @@ BOOST_AUTO_TEST_CASE(StopWhileStarting)
 
 	BOOST_REQUIRE(wait_state(Session::Stopped, 10000));
 	BOOST_CHECK(std::find(states.begin(), states.end(), Session::Stopping) != states.end());
+}
+
+BOOST_AUTO_TEST_CASE(StopInputFileWhileStarting)
+{
+	const auto formats = Session::sr_context->input_formats();
+	const auto it = formats.find("binary");
+	if (it == formats.end())
+		return;
+
+	// 12 MiB is three InputFile chunks: open() buffers the first 4 MiB, and
+	// run() reads the remaining 8 MiB unless stopped before the loop
+	QTemporaryDir dir;
+	BOOST_REQUIRE(dir.isValid());
+	const QString path = dir.filePath("samples.bin");
+	const uint64_t total_samples = 12u * 1024 * 1024;
+	{
+		QFile f(path);
+		BOOST_REQUIRE(f.open(QIODevice::WriteOnly));
+		const QByteArray block(1024 * 1024, '\x55');
+		for (int i = 0; i < 12; i++)
+			BOOST_REQUIRE_EQUAL(f.write(block), block.size());
+	}
+
+	auto input_file = make_shared<pv::devices::InputFile>(
+		Session::sr_context, path.toStdString(), it->second,
+		std::map<std::string, Glib::VariantBase>());
+	bool opened = false;
+	session->set_device(input_file, [&](bool ok) { opened = ok; });
+	BOOST_REQUIRE(watch.wait_for([&]() { return opened; }, 10000));
+
+	// Exact sequence acquisition_proc() runs when stopped during Starting:
+	// only the 4 MiB buffered during open() may be flushed, not the whole file
+	input_file->start();
+	input_file->stop();
+	input_file->run();
+	BOOST_CHECK_LT(session->get_segment_sample_count(0), total_samples);
+
+	// Reloading afterwards still reads the full file
+	session->start_capture([](const QString) {});
+	BOOST_REQUIRE(watch.wait_for([&]() {
+		return session->get_capture_state() == Session::Stopped &&
+			session->get_segment_sample_count(0) == total_samples; }, 10000));
+
+	// A reload stopped during Starting loads nothing at all
+	for (auto& sb : session->signalbases())
+		sb->clear_sample_data();
+	input_file->start();
+	input_file->stop();
+	input_file->run();
+	BOOST_CHECK_EQUAL(session->signalbases().front()->logic_data()->logic_segments().size(), 0u);
 }
 
 BOOST_AUTO_TEST_CASE(RestartAndReopenAreDeferred)

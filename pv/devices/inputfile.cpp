@@ -156,6 +156,7 @@ void InputFile::close()
 
 void InputFile::start()
 {
+	interrupt_ = false;
 }
 
 void InputFile::run()
@@ -164,6 +165,9 @@ void InputFile::run()
 		return;
 
 	if (!f) {
+		if (interrupt_)
+			return;
+
 		// Previous call to run() processed the entire file already
 		f = new ifstream(file_name_, ios::binary);
 		input_->reset();
@@ -171,7 +175,6 @@ void InputFile::run()
 
 	vector<char> buffer(BufferSize);
 
-	interrupt_ = false;
 	while (!interrupt_ && !f->eof()) {
 		f->read(buffer.data(), BufferSize);
 		const streamsize size = f->gcount();
