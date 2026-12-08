@@ -91,6 +91,14 @@ public:
 		map<const sigrok::ConfigKey *, Glib::VariantBase> drvopts,
 		function<void (list< shared_ptr<devices::HardwareDevice> >)> done);
 
+	/**
+	 * Lists the serial ports (including Bluetooth and HID ones) on a
+	 * worker thread: the Bluetooth scan alone takes seconds. done is called
+	 * on the GUI thread with the ports and their descriptions. Requests
+	 * made while a listing runs get its result.
+	 */
+	void list_serials_async(function<void (map<string, string>)> done);
+
 	const map<string, string> get_device_info(
 		const shared_ptr<devices::Device> device);
 
@@ -121,6 +129,8 @@ protected:
 	shared_ptr<devices::HardwareDevice> user_spec_device_;
 
 	std::unique_ptr<DeviceThread> scan_thread_;
+	std::unique_ptr<DeviceThread> serial_thread_;
+	list< function<void (map<string, string>)> > serial_waiters_;
 	/// Expires with the device manager; guards queued scan completions
 	shared_ptr<bool> alive_;
 };

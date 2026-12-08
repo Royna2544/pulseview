@@ -23,6 +23,7 @@
 
 #include <QGroupBox>
 #include <QLabel>
+#include <QLineEdit>
 #include <QPointer>
 #include <QRadioButton>
 
@@ -196,10 +197,37 @@ void Connect::populate_drivers()
 void Connect::populate_serials(shared_ptr<Driver> driver)
 {
 	serial_devices_.clear();
-	for (auto& serial : device_manager_.context()->serials(driver))
-		serial_devices_.addItem(QString("%1 (%2)").arg(
-			serial.first.c_str(), serial.second.c_str()),
-			QString::fromStdString(serial.first));
+
+	// Only drivers that take a serial port need the list. Listing the
+	// ports includes a Bluetooth scan, which takes seconds, so it runs on
+	// a worker thread; the port can be typed in meanwhile.
+	if (!driver->scan_options().count(ConfigKey::SERIALCOMM))
+		return;
+
+	serial_devices_.lineEdit()->setPlaceholderText(tr("Looking for serial ports..."));
+
+	const shared_ptr<Driver> requested = driver;
+	QPointer<Connect> self(this);
+	device_manager_.list_serials_async(
+		[self, requested](map<string, string> serials) {
+			if (!self)
+				return;
+			self->serial_devices_.lineEdit()->setPlaceholderText(QString());
+
+			// Ignore the result if another driver was selected meanwhile
+			const int index = self->drivers_.currentIndex();
+			if ((index < 0) || (self->drivers_.itemData(index).
+					value<shared_ptr<Driver>>() != requested))
+				return;
+
+			const QString typed = self->serial_devices_.currentText();
+			for (auto& serial : serials)
+				self->serial_devices_.addItem(QString("%1 (%2)").arg(
+					serial.first.c_str(), serial.second.c_str()),
+					QString::fromStdString(serial.first));
+			if (!typed.isEmpty())
+				self->serial_devices_.setEditText(typed);
+		});
 }
 
 void Connect::unset_connection()

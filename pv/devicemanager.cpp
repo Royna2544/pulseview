@@ -155,6 +155,7 @@ DeviceManager::~DeviceManager()
 {
 	// Finish a scan in progress before the devices go away
 	scan_thread_.reset();
+	serial_thread_.reset();
 }
 
 const shared_ptr<sigrok::Context>& DeviceManager::context() const
@@ -323,6 +324,38 @@ void DeviceManager::driver_scan_async(shared_ptr<Driver> driver,
 			[this, alive, driver, found, done]() {
 				if (alive.lock())
 					done(add_scanned_devices(driver, found));
+			}, Qt::QueuedConnection);
+	});
+}
+
+void DeviceManager::list_serials_async(
+	function<void (map<string, string>)> done)
+{
+	serial_waiters_.push_back(done);
+	if (serial_waiters_.size() > 1)
+		return;  // A listing is running, its result goes to all waiters
+
+	if (!serial_thread_)
+		serial_thread_.reset(new DeviceThread());
+
+	std::weak_ptr<bool> alive = alive_;
+	shared_ptr<sigrok::Context> context = context_;
+	serial_thread_->post([this, alive, context]() {
+		map<string, string> serials;
+		try {
+			serials = context->serials(nullptr);
+		} catch (const sigrok::Error &e) {
+			qWarning() << "Failed to list serial ports:" << e.what();
+		}
+
+		QMetaObject::invokeMethod(QApplication::instance(),
+			[this, alive, serials]() {
+				if (!alive.lock())
+					return;
+				list< function<void (map<string, string>)> > waiters;
+				waiters.swap(serial_waiters_);
+				for (auto &waiter : waiters)
+					waiter(serials);
 			}, Qt::QueuedConnection);
 	});
 }
