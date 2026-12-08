@@ -76,7 +76,9 @@ Device::Device(shared_ptr<sigrok::Configurable> configurable) :
 			if ((key->id() == SR_CONF_CONTINUOUS) || (key->id() == SR_CONF_TRIGGER_MATCH) ||
 			    (key->id() == SR_CONF_CONN) || (key->id() == SR_CONF_SERIALCOMM) || (key->id() == SR_CONF_NUM_LOGIC_CHANNELS) ||
 			    (key->id() == SR_CONF_NUM_ANALOG_CHANNELS) || (key->id() == SR_CONF_SESSIONFILE) || (key->id() == SR_CONF_CAPTUREFILE) ||
-			    (key->id() == SR_CONF_CAPTURE_UNITSIZE))
+			    (key->id() == SR_CONF_CAPTURE_UNITSIZE) || (key->id() == SR_CONF_HARDWARE_VERSION) ||
+			    (key->id() == SR_CONF_USB_VERSION) || (key->id() == SR_CONF_LINK_STOP_REASON) ||
+			    (key->id() == SR_CONF_KEY_PRESSED))
 				continue;
 
 			qDebug() << QString(tr("Note for device developers: Ignoring device configuration capability '%1' " \
@@ -118,6 +120,23 @@ Device::Device(shared_ptr<sigrok::Configurable> configurable) :
 			bind_enum(descr, "", key, capabilities, get, set);
 			break;
 
+		case SR_CONF_ADC_PRECISION:
+		case SR_CONF_ADC_CHANNEL:
+			if (capabilities.count(Capability::LIST))
+				bind_enum(descr, "", key, capabilities, get, set);
+			break;
+
+		case SR_CONF_LED_BRIGHTNESS:
+			if (capabilities.count(Capability::LIST))
+				bind_enum(descr, "", key, capabilities, get, set,
+					[](Glib::VariantBase gvar) {
+						return QString("%1 %").arg(g_variant_get_uint64(gvar.gobj()));
+					});
+			else
+				bind_int(descr, "", "%", pair<int64_t, int64_t>(0, 100), get, set);
+			break;
+
+		case SR_CONF_KEY_START_STOP:
 		case SR_CONF_FILTER:
 		case SR_CONF_EXTERNAL_CLOCK:
 		case SR_CONF_RLE:
