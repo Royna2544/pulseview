@@ -1944,6 +1944,14 @@ void DecodeSignal::logic_output_callback(srd_proto_data *pdata, void *decode_sig
 
 void DecodeSignal::on_capture_state_changed(int state)
 {
+	// A new acquisition replaces the input data: drop the annotations right
+	// away. With a trigger the state only becomes Running once it fired, and
+	// the acquisition may end before that.
+	if (state == Session::Starting) {
+		logic_mux_data_invalid_ = true;
+		reset_decode();
+	}
+
 	// If a new acquisition was started, we need to start decoding from scratch
 	if (state == Session::Running) {
 		logic_mux_data_invalid_ = true;
