@@ -39,6 +39,7 @@
 
 #include <QObject>
 #include <QSettings>
+#include <QTimer>
 #include <QString>
 #include <QElapsedTimer>
 
@@ -75,6 +76,7 @@ struct srd_channel;
 
 namespace sigrok {
 class Analog;
+class ConnectionState;
 class Channel;
 class Device;
 class InputFormat;
@@ -137,6 +139,13 @@ public:
 	/// Whether the device is acquiring (waiting for a trigger or running).
 	static bool is_acquiring(int state);
 
+	/// Whether the hardware device is still connected.
+	enum device_connection {
+		DeviceConnected,     ///< Connected, or the state is not known
+		DeviceDisconnected,  ///< Disconnected, nothing is at its port
+		DeviceReturned       ///< Connected again, Run opens it again
+	};
+
 	static shared_ptr<sigrok::Context> sr_context;
 
 public:
@@ -171,7 +180,12 @@ public:
 
 	void save_setup(QSettings &settings) const;
 	void save_settings(QSettings &settings) const;
-	void restore_setup(QSettings &settings);
+	/**
+	 * Restores channels, generated and decode signals, markers and, if
+	 * restore_views is true, the views from settings written by
+	 * save_setup().
+	 */
+	void restore_setup(QSettings &settings, bool restore_views = true);
 
 	/**
 	 * Restores the device, setup and (for files) the data of a saved
@@ -199,8 +213,11 @@ public:
 	void set_default_device();
 	bool using_file_device() const;
 
-	/// Whether a device is currently being opened.
+	/// Whether a device is currently being opened or looked up again.
 	bool device_opening() const;
+
+	/// Connection state of the hardware device, polled while idle.
+	device_connection get_device_connection() const;
 
 	/// The error the last failed acquisition or device open ended with.
 	QString last_error() const;
@@ -263,7 +280,12 @@ private:
 	void on_device_opened(shared_ptr<devices::Device> device,
 		QString error, function<void (bool)> on_ready);
 	void on_acquisition_finished(QString error,
-		function<void (const QString)> error_handler);
+		function<void (const QString)> error_handler,
+		const sigrok::ConnectionState *connection, bool restart);
+
+	void check_device_connection();
+	void set_device_connection(const sigrok::ConnectionState *state);
+	void reconnect_device(function<void (bool)> on_ready);
 
 	void update_signals();
 
@@ -302,6 +324,7 @@ private:
 Q_SIGNALS:
 	void capture_state_changed(int state);
 	void device_changed();
+	void device_connection_changed(int state);
 
 	void signals_changed();
 
@@ -342,6 +365,12 @@ private:
 	/// Runs device open/close and acquisitions, see DeviceThread.
 	unique_ptr<DeviceThread> device_thread_;
 	shared_ptr<devices::Device> opening_device_;
+	bool reconnecting_;
+
+	/// Polls the connection state of the hardware device while idle
+	QTimer connection_timer_;
+	device_connection device_connection_;
+	bool connection_check_pending_;
 	deque< function<void ()> > idle_actions_;
 	QString last_error_;
 

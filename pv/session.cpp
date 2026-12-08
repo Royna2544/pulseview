@@ -126,16 +126,25 @@ Session::Session(DeviceManager &device_manager, QString name) :
 	name_(name),
 	capture_state_(Stopped),
 	device_thread_(new DeviceThread()),
+	reconnecting_(false),
+	device_connection_(DeviceConnected),
+	connection_check_pending_(false),
 	cur_samplerate_(0),
 	data_saved_(true)
 {
 	// Use this name also for the QObject instance
 	setObjectName(name_);
+
+	connection_timer_.setInterval(1000);
+	connect(&connection_timer_, &QTimer::timeout,
+		this, &Session::check_device_connection);
+	connection_timer_.start();
 }
 
 Session::~Session()
 {
 	shutting_down_ = true;
+	connection_timer_.stop();
 	idle_actions_.clear();
 
 	// Request the acquisition to end, have the device closed after it and
@@ -390,7 +399,7 @@ void Session::save_settings(QSettings &settings) const
 	}
 }
 
-void Session::restore_setup(QSettings &settings)
+void Session::restore_setup(QSettings &settings, bool restore_views)
 {
 	// Restore channels
 	for (shared_ptr<data::SignalBase> base : signalbases_) {
@@ -435,7 +444,7 @@ void Session::restore_setup(QSettings &settings)
 #endif
 
 	// Restore views
-	int views = settings.value("views").toInt();
+	int views = restore_views ? settings.value("views").toInt() : 0;
 
 	for (int i = 0; i < views; i++) {
 		settings.beginGroup("view" + QString::number(i));
@@ -484,22 +493,30 @@ void Session::restore_setup(QSettings &settings)
 }
 
 /**
- * Copies the current group of settings, so that it can be applied once a
- * device has been opened asynchronously.
+ * Creates an empty settings object that is kept in memory only.
  */
-static shared_ptr<QSettings> snapshot_settings(QSettings &settings)
+static shared_ptr<QSettings> memory_settings()
 {
 	static atomic<uint64_t> next_id{0};
 
 	// A unique resource path keeps the QSettings map purely in memory
 	// without touching the filesystem or requiring a writable temp directory
-	shared_ptr<QSettings> copy(
+	return shared_ptr<QSettings>(
 		new QSettings(QString(":/session-snapshot/%1").arg(next_id++),
 			QSettings::IniFormat),
 		[](QSettings *s) {
 			s->clear();
 			delete s;
 		});
+}
+
+/**
+ * Copies the current group of settings, so that it can be applied once a
+ * device has been opened asynchronously.
+ */
+static shared_ptr<QSettings> snapshot_settings(QSettings &settings)
+{
+	shared_ptr<QSettings> copy = memory_settings();
 
 	for (const QString &key : settings.allKeys())
 		copy->setValue(key, settings.value(key));
@@ -652,6 +669,11 @@ void Session::do_set_device(shared_ptr<devices::Device> device,
 
 	device_.reset();
 
+	if (device_connection_ != DeviceConnected) {
+		device_connection_ = DeviceConnected;
+		device_connection_changed(device_connection_);
+	}
+
 	// Revert name back to default name (e.g. "Session 1") as the data is gone
 	name_ = default_name_;
 	name_changed();
@@ -753,7 +775,12 @@ void Session::on_device_opened(shared_ptr<devices::Device> device,
 
 bool Session::device_opening() const
 {
-	return (bool)opening_device_;
+	return (bool)opening_device_ || reconnecting_;
+}
+
+Session::device_connection Session::get_device_connection() const
+{
+	return device_connection_;
 }
 
 QString Session::last_error() const
@@ -763,7 +790,7 @@ QString Session::last_error() const
 
 void Session::when_idle(function<void ()> fn)
 {
-	if (!opening_device_ && is_idle(get_capture_state()))
+	if (!opening_device_ && !reconnecting_ && is_idle(get_capture_state()))
 		fn();
 	else
 		idle_actions_.push_back(std::move(fn));
@@ -771,7 +798,7 @@ void Session::when_idle(function<void ()> fn)
 
 void Session::run_idle_actions()
 {
-	while (!idle_actions_.empty() && !opening_device_ &&
+	while (!idle_actions_.empty() && !opening_device_ && !reconnecting_ &&
 		is_idle(get_capture_state())) {
 		function<void ()> fn = std::move(idle_actions_.front());
 		idle_actions_.pop_front();
@@ -957,7 +984,7 @@ Session::capture_state Session::get_capture_state() const
 
 void Session::start_capture(function<void (const QString)> error_handler)
 {
-	if (opening_device_ || !is_idle(get_capture_state())) {
+	if (opening_device_ || reconnecting_ || !is_idle(get_capture_state())) {
 		// Restart once the device is open or the running capture stopped
 		stop_capture();
 		when_idle([this, error_handler]() { start_capture(error_handler); });
@@ -966,6 +993,17 @@ void Session::start_capture(function<void (const QString)> error_handler)
 
 	if (!device_) {
 		error_handler(tr("No active device set, can't start acquisition."));
+		return;
+	}
+
+	// The device was disconnected: scan for it, it may be connected again
+	if (device_connection_ != DeviceConnected) {
+		reconnect_device([this, error_handler](bool ok) {
+			if (ok)
+				start_capture(error_handler);
+			else if (device_)
+				error_handler(tr("The device is not connected."));
+		});
 		return;
 	}
 
@@ -1421,6 +1459,12 @@ void Session::acquisition_proc(shared_ptr<devices::Device> device,
 	QString error;
 	LogCapture log;
 
+	// Connection state of a hardware device, checked before and after
+	const shared_ptr<sigrok::Device> sr_device = device->device();
+	const sigrok::ConnectionState *connection =
+		sigrok::ConnectionState::UNKNOWN;
+	bool restart = false;
+
 #ifdef ENABLE_FLOW
 	pipeline_ = Pipeline::create();
 
@@ -1468,12 +1512,23 @@ void Session::acquisition_proc(shared_ptr<devices::Device> device,
 	highest_segment_id_ = -1;
 	frame_began_ = false;
 
+	// A device disconnected since the last check is looked up again by
+	// start_capture(), it can't be used any more
+	if (sr_device)
+		connection = sr_device->connection_state();
+	if (connection == sigrok::ConnectionState::REPLACED)
+		restart = true;
+	else if (connection == sigrok::ConnectionState::GONE)
+		error = tr("The device is not connected.");
+
 	bool started = false;
-	try {
-		device->start();
-		started = true;
-	} catch (Error& e) {
-		error = QString::fromUtf8(e.what());
+	if (!restart && error.isEmpty()) {
+		try {
+			device->start();
+			started = true;
+		} catch (Error& e) {
+			error = QString::fromUtf8(e.what());
+		}
 	}
 
 	if (started) {
@@ -1494,6 +1549,14 @@ void Session::acquisition_proc(shared_ptr<devices::Device> device,
 		}
 
 		qDebug("Acquisition took %.2f s", acq_time_.elapsed() / 1000.);
+
+		// Drivers end the acquisition when the device is disconnected,
+		// some without an error
+		connection = sr_device->connection_state();
+		if ((connection == sigrok::ConnectionState::GONE) ||
+			(connection == sigrok::ConnectionState::REPLACED))
+			error = tr("The device was disconnected during the acquisition.") +
+				(error.isEmpty() ? QString() : "\n\n" + error);
 	}
 
 	// Confirm that SR_DF_END was received
@@ -1511,13 +1574,26 @@ void Session::acquisition_proc(shared_ptr<devices::Device> device,
 	if (out_of_memory_)
 		error = tr("Out of memory, acquisition stopped.");
 
-	QMetaObject::invokeMethod(this, [this, error, error_handler]() {
-		on_acquisition_finished(error, error_handler); }, Qt::QueuedConnection);
+	QMetaObject::invokeMethod(this,
+		[this, error, error_handler, connection, restart]() {
+			on_acquisition_finished(error, error_handler, connection, restart);
+		}, Qt::QueuedConnection);
 }
 
 void Session::on_acquisition_finished(QString error,
-	function<void (const QString)> error_handler)
+	function<void (const QString)> error_handler,
+	const sigrok::ConnectionState *connection, bool restart)
 {
+	set_device_connection(connection);
+
+	// The device was connected again since the last check, start_capture()
+	// opens it again
+	if (restart && !shutting_down_) {
+		set_capture_state(Stopped);
+		start_capture(error_handler);
+		return;
+	}
+
 	// We now have unsaved data unless we just "captured" from a file
 	shared_ptr<devices::File> file_device =
 		dynamic_pointer_cast<devices::File>(device_);
@@ -1535,6 +1611,170 @@ void Session::on_acquisition_finished(QString error,
 	}
 
 	run_idle_actions();
+}
+
+void Session::check_device_connection()
+{
+	if (shutting_down_ || connection_check_pending_ || reconnecting_ ||
+		opening_device_ || !is_idle(get_capture_state()))
+		return;
+
+	shared_ptr<devices::HardwareDevice> device =
+		dynamic_pointer_cast<devices::HardwareDevice>(device_);
+	if (!device)
+		return;
+
+	// An open USB device is sent a request, this is done on the device thread
+	connection_check_pending_ = true;
+	device_thread_->post([this, device]() {
+		const sigrok::ConnectionState *state =
+			device->hardware_device()->connection_state();
+
+		QMetaObject::invokeMethod(this, [this, device, state]() {
+			connection_check_pending_ = false;
+			if (device == device_)
+				set_device_connection(state);
+		}, Qt::QueuedConnection);
+	});
+}
+
+void Session::set_device_connection(const sigrok::ConnectionState *state)
+{
+	device_connection connection;
+
+	if (state == sigrok::ConnectionState::PRESENT)
+		connection = DeviceConnected;
+	else if (state == sigrok::ConnectionState::GONE)
+		connection = DeviceDisconnected;
+	else if (state == sigrok::ConnectionState::REPLACED)
+		connection = DeviceReturned;
+	else
+		return;
+
+	if (connection == device_connection_)
+		return;
+
+	device_connection_ = connection;
+
+	switch (connection) {
+	case DeviceConnected:
+		qInfo() << "Device is connected";
+		break;
+	case DeviceDisconnected:
+		qWarning() << "Device was disconnected";
+		break;
+	case DeviceReturned:
+		qInfo() << "Device was connected again, Run opens it again";
+		break;
+	}
+
+	device_connection_changed(connection);
+}
+
+/**
+ * Reads the configuration values that can be read and set, ordered by key.
+ */
+static vector< pair<const ConfigKey*, VariantBase> > settable_config(
+	shared_ptr<sigrok::Device> device)
+{
+	map< int, pair<const ConfigKey*, VariantBase> > sorted;
+
+	for (const ConfigKey *key : device->config_keys()) {
+		if (!device->config_check(key, sigrok::Capability::GET) ||
+			!device->config_check(key, sigrok::Capability::SET))
+			continue;
+
+		try {
+			sorted[key->id()] = make_pair(key, device->config_get(key));
+		} catch (const Error &e) {
+			// Drivers may need the (disconnected) device for some keys
+		}
+	}
+
+	vector< pair<const ConfigKey*, VariantBase> > result;
+	for (auto &entry : sorted)
+		result.push_back(entry.second);
+
+	return result;
+}
+
+void Session::reconnect_device(function<void (bool)> on_ready)
+{
+	shared_ptr<devices::HardwareDevice> old_device =
+		dynamic_pointer_cast<devices::HardwareDevice>(device_);
+	assert(old_device);
+
+	const shared_ptr<sigrok::HardwareDevice> sr_device =
+		old_device->hardware_device();
+	const string serial_num = sr_device->serial_number();
+	const string connection_id = sr_device->connection_id();
+
+	// What the new device instance gets: channel settings, generated and
+	// decode signals, markers and the device configuration
+	shared_ptr<QSettings> setup = memory_settings();
+	save_setup(*setup);
+	const vector< pair<const ConfigKey*, VariantBase> > config =
+		settable_config(sr_device);
+
+	reconnecting_ = true;
+	device_changed();
+
+	device_manager_.driver_scan_async(sr_device->driver(),
+		map<const ConfigKey*, VariantBase>(),
+		[this, old_device, serial_num, connection_id, setup, config,
+			on_ready](list< shared_ptr<devices::HardwareDevice> > found) {
+		reconnecting_ = false;
+
+		// The scan replaced the driver's devices in the device list
+		if (main_bar_)
+			main_bar_->update_device_list();
+
+		shared_ptr<devices::HardwareDevice> device;
+		for (const shared_ptr<devices::HardwareDevice> &d : found) {
+			const shared_ptr<sigrok::HardwareDevice> sr_dev =
+				d->hardware_device();
+			if ((!connection_id.empty() &&
+					(sr_dev->connection_id() == connection_id)) ||
+				(!serial_num.empty() && (serial_num != "0") &&
+					(sr_dev->serial_number() == serial_num))) {
+				device = d;
+				break;
+			}
+		}
+
+		if (shutting_down_ || !device || (device_ != old_device)) {
+			device_changed();
+			on_ready(false);
+			run_idle_actions();
+			return;
+		}
+
+		qInfo() << "Opening the reconnected device";
+		set_device(device, [this, device, setup, config, on_ready](bool ok) {
+			if (ok) {
+				restore_setup(*setup, false);
+
+				const shared_ptr<sigrok::Device> sr_dev = device->device();
+				for (const auto &entry : config) {
+					if (!sr_dev->config_check(entry.first,
+							sigrok::Capability::SET))
+						continue;
+					try {
+						sr_dev->config_set(entry.first, entry.second);
+					} catch (const Error &e) {
+						qWarning() << "Can't restore" <<
+							QString::fromStdString(entry.first->identifier()) <<
+							"after reconnecting:" << e.what();
+					}
+				}
+
+				if (main_bar_)
+					main_bar_->update_device_list();
+			}
+
+			on_ready(ok);
+		});
+	});
 }
 
 void Session::free_unused_memory()

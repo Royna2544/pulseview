@@ -351,6 +351,8 @@ shared_ptr<Session> MainWindow::add_session()
 		this, SLOT(on_session_name_changed()));
 	connect(session.get(), SIGNAL(device_changed()),
 		this, SLOT(on_session_device_changed()));
+	connect(session.get(), SIGNAL(device_connection_changed(int)),
+		this, SLOT(on_session_device_changed()));
 	connect(session.get(), SIGNAL(capture_state_changed(int)),
 		this, SLOT(on_session_capture_state_changed(int)));
 
@@ -694,11 +696,13 @@ void MainWindow::update_acq_button(Session *session)
 	int state;
 	QString run_caption;
 	bool opening = false;
+	int connection = Session::DeviceConnected;
 
 	if (session) {
 		state = session->get_capture_state();
 		run_caption = session->using_file_device() ? tr("Reload") : tr("Run");
 		opening = session->device_opening();
+		connection = session->get_device_connection();
 	} else {
 		state = Session::Stopped;
 		run_caption = tr("Run");
@@ -726,6 +730,11 @@ void MainWindow::update_acq_button(Session *session)
 		text = tr("Stopping...");
 		break;
 	}
+
+	if (Session::is_idle(state) && (connection == Session::DeviceDisconnected))
+		tool_tip = tr("The device is disconnected");
+	else if (Session::is_idle(state) && (connection == Session::DeviceReturned))
+		tool_tip = tr("The device was connected again, Run opens it again");
 
 	if (opening) {
 		text = tr("Opening...");
