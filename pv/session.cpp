@@ -1567,9 +1567,12 @@ void Session::acquisition_proc(shared_ptr<devices::Device> device,
 	// Optimize memory usage
 	free_unused_memory();
 
-	// Include any logged driver errors when start() or run() failed
-	if (!error.isEmpty() && !log.errors().isEmpty())
-		error = log.errors().join("\n") + "\n\n" + error;
+	// Include any logged driver errors when start() or run() failed. Some
+	// drivers end the acquisition with an error without run() failing,
+	// report their errors as the acquisition's error.
+	if (!log.errors().isEmpty())
+		error = log.errors().join("\n") +
+			(error.isEmpty() ? QString() : "\n\n" + error);
 
 	if (out_of_memory_)
 		error = tr("Out of memory, acquisition stopped.");
