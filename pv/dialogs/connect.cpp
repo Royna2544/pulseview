@@ -67,6 +67,7 @@ Connect::Connect(QWidget *parent, pv::DeviceManager &device_manager) :
 	connect(&button_box_, SIGNAL(accepted()), this, SLOT(accept()));
 	connect(&button_box_, SIGNAL(rejected()), this, SLOT(reject()));
 
+	drivers_.setObjectName("drivers");
 	populate_drivers();
 	connect(&drivers_, SIGNAL(activated(int)), this, SLOT(driver_selected(int)));
 
@@ -87,6 +88,7 @@ Connect::Connect(QWidget *parent, pv::DeviceManager &device_manager) :
 	serial_config_ = new QWidget();
 	QHBoxLayout *serial_config_layout = new QHBoxLayout(serial_config_);
 
+	serial_devices_.setObjectName("serialDevices");
 	serial_devices_.setEditable(true);
 	serial_devices_.setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
 
@@ -196,29 +198,26 @@ void Connect::populate_drivers()
 
 void Connect::populate_serials(shared_ptr<Driver> driver)
 {
+	const quint64 request = ++serial_request_;
 	serial_devices_.clear();
 
 	// Only drivers that take a serial port need the list. Listing the
 	// ports includes a Bluetooth scan, which takes seconds, so it runs on
 	// a worker thread; the port can be typed in meanwhile.
-	if (!driver->scan_options().count(ConfigKey::SERIALCOMM))
+	if (!driver->scan_options().count(ConfigKey::SERIALCOMM)) {
+		serial_devices_.lineEdit()->setPlaceholderText(QString());
 		return;
+	}
 
 	serial_devices_.lineEdit()->setPlaceholderText(tr("Looking for serial ports..."));
 
-	const shared_ptr<Driver> requested = driver;
 	QPointer<Connect> self(this);
 	device_manager_.list_serials_async(
-		[self, requested](map<string, string> serials) {
-			if (!self)
+		[self, request](map<string, string> serials) {
+			// A driver can be selected again before its first listing finishes.
+			if (!self || self->serial_request_ != request)
 				return;
 			self->serial_devices_.lineEdit()->setPlaceholderText(QString());
-
-			// Ignore the result if another driver was selected meanwhile
-			const int index = self->drivers_.currentIndex();
-			if ((index < 0) || (self->drivers_.itemData(index).
-					value<shared_ptr<Driver>>() != requested))
-				return;
 
 			const QString typed = self->serial_devices_.currentText();
 			for (auto& serial : serials)
@@ -264,13 +263,12 @@ void Connect::scan_pressed()
 	map<const ConfigKey *, VariantBase> drvopts;
 
 	if (serial_config_->isEnabled()) {
-		QString serial;
+		QString serial = serial_devices_.currentText();
 		const int index = serial_devices_.currentIndex();
-		if (index >= 0 && index < serial_devices_.count() &&
-		    serial_devices_.currentText() == serial_devices_.itemText(index))
-			serial = serial_devices_.itemData(index).toString();
-		else
-			serial = serial_devices_.currentText();
+		// Only discovered rows have a port ID. Return can insert a typed row.
+		const QVariant port = serial_devices_.itemData(index);
+		if (port.isValid() && serial == serial_devices_.itemText(index))
+			serial = port.toString();
 
 		drvopts[ConfigKey::CONN] = Variant<ustring>::create(
 			serial.toUtf8().constData());

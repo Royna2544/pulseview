@@ -134,23 +134,7 @@ struct SessionFixture
 {
 	SessionFixture()
 	{
-		static int argc = 1;
-		static char arg0[] = "pulseview-test";
-		static char *argv[] = { arg0, nullptr };
-		static char platform[] = "QT_QPA_PLATFORM=offscreen";
-
-		if (!QApplication::instance()) {
-			putenv(platform);
-			new QApplication(argc, argv);
-		}
-
-		if (!Session::sr_context) {
-			// Installs the libsigrok log handler, as main() does
-			pv::logging.init();
-			Session::sr_context = sigrok::Context::create();
-		}
-
-		device_manager = make_shared<pv::DeviceManager>(Session::sr_context,
+		device_manager = make_shared<pv::DeviceManager>(test_context(),
 			test_driver(), false);
 		device = device_manager->user_spec_device();
 		BOOST_REQUIRE_MESSAGE(device, "No device found for driver " << test_driver());
@@ -487,14 +471,41 @@ BOOST_AUTO_TEST_CASE(AsyncScan)
 
 BOOST_AUTO_TEST_CASE(ScanOutlivedByCompletion)
 {
-	// Destroying the device manager with a scan in flight must not call back
+	// Destruction joins the worker, leaving its queued GUI completions to drain.
 	auto dm = make_shared<pv::DeviceManager>(Session::sr_context, "", false);
-	bool called = false;
+	bool called = false, listed = false;
+	dm->list_serials_async([&](map<string, string>) { listed = true; });
 	dm->driver_scan_async(device->hardware_device()->driver(), {},
 		[&](std::list< shared_ptr<pv::devices::HardwareDevice> >) { called = true; });
 	dm.reset();
-	watch.wait_for([]() { return false; }, 200);
+	QCoreApplication::sendPostedEvents(QApplication::instance(), QEvent::MetaCall);
 	BOOST_CHECK(!called);
+	BOOST_CHECK(!listed);
+}
+
+BOOST_AUTO_TEST_CASE(SerialListingBeforeScan)
+{
+	const auto gui = std::this_thread::get_id();
+	unsigned int listings = 0;
+	bool scanned = false;
+	map<string, string> first;
+	auto listed = [&](map<string, string> ports) {
+		BOOST_CHECK(std::this_thread::get_id() == gui);
+		if (listings++ == 0)
+			first = ports;
+		else
+			BOOST_CHECK(first == ports);
+	};
+	device_manager->list_serials_async(listed);
+	device_manager->list_serials_async(listed);
+	device_manager->driver_scan_async(device->hardware_device()->driver(), {},
+		[&](std::list< shared_ptr<pv::devices::HardwareDevice> >) {
+			BOOST_CHECK_EQUAL(listings, 2u);
+			scanned = true;
+		});
+	BOOST_CHECK_EQUAL(listings, 0u);
+	BOOST_CHECK(!scanned);
+	BOOST_REQUIRE(watch.wait_for([&]() { return scanned; }, 60000));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

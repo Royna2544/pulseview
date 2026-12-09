@@ -67,7 +67,7 @@ public:
 	DeviceManager(shared_ptr<sigrok::Context> context,
 		std::string driver, bool do_scan);
 
-	~DeviceManager();
+	virtual ~DeviceManager();
 
 	const shared_ptr<sigrok::Context>& context() const;
 
@@ -87,7 +87,7 @@ public:
 	 * slow scans (serial ports, network) do not block the GUI. The device
 	 * list is updated and done is called on the GUI thread afterwards.
 	 */
-	void driver_scan_async(shared_ptr<sigrok::Driver> driver,
+	virtual void driver_scan_async(shared_ptr<sigrok::Driver> driver,
 		map<const sigrok::ConfigKey *, Glib::VariantBase> drvopts,
 		function<void (list< shared_ptr<devices::HardwareDevice> >)> done);
 
@@ -97,7 +97,7 @@ public:
 	 * on the GUI thread with the ports and their descriptions. Requests
 	 * made while a listing runs get its result.
 	 */
-	void list_serials_async(function<void (map<string, string>)> done);
+	virtual void list_serials_async(function<void (map<string, string>)> done);
 
 	const map<string, string> get_device_info(
 		const shared_ptr<devices::Device> device);
@@ -106,6 +106,9 @@ public:
 		const map<string, string> search_info);
 
 private:
+	/// Async scans and serial enumeration share one worker for backend access.
+	DeviceThread &scan_thread();
+
 	/// Runs the driver's scan; may be called on any thread.
 	static vector< shared_ptr<sigrok::HardwareDevice> > scan_devices(
 		shared_ptr<sigrok::Driver> driver,
@@ -129,7 +132,6 @@ protected:
 	shared_ptr<devices::HardwareDevice> user_spec_device_;
 
 	std::unique_ptr<DeviceThread> scan_thread_;
-	std::unique_ptr<DeviceThread> serial_thread_;
 	list< function<void (map<string, string>)> > serial_waiters_;
 	/// Expires with the device manager; guards queued scan completions
 	shared_ptr<bool> alive_;

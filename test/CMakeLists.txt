@@ -97,6 +97,7 @@ set(pulseview_TEST_SOURCES
 	${PROJECT_SOURCE_DIR}/pv/widgets/sweeptimingwidget.cpp
 	${PROJECT_SOURCE_DIR}/pv/widgets/timestampspinbox.cpp
 	${PROJECT_SOURCE_DIR}/pv/widgets/wellarray.cpp
+	connect.cpp
 	data/analogsegment.cpp
 	data/logicsegment.cpp
 	data/rowdata.cpp

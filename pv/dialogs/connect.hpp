@@ -96,6 +96,7 @@ private:
 
 	QWidget *serial_config_;
 	QComboBox serial_devices_, serial_baudrate_;
+	quint64 serial_request_ = 0;
 
 	QWidget *tcp_config_;
 	QLineEdit *tcp_host_;

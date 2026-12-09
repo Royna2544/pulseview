@@ -153,9 +153,8 @@ DeviceManager::DeviceManager(shared_ptr<Context> context,
 
 DeviceManager::~DeviceManager()
 {
-	// Finish a scan in progress before the devices go away
+	// Finish any discovery in progress before the devices go away
 	scan_thread_.reset();
-	serial_thread_.reset();
 }
 
 const shared_ptr<sigrok::Context>& DeviceManager::context() const
@@ -299,6 +298,13 @@ DeviceManager::driver_scan(
 	return add_scanned_devices(driver, scan_devices(driver, drvopts));
 }
 
+DeviceThread &DeviceManager::scan_thread()
+{
+	if (!scan_thread_)
+		scan_thread_.reset(new DeviceThread());
+	return *scan_thread_;
+}
+
 void DeviceManager::driver_scan_async(shared_ptr<Driver> driver,
 	map<const ConfigKey *, VariantBase> drvopts,
 	function<void (list< shared_ptr<devices::HardwareDevice> >)> done)
@@ -310,11 +316,8 @@ void DeviceManager::driver_scan_async(shared_ptr<Driver> driver,
 		return;
 	}
 
-	if (!scan_thread_)
-		scan_thread_.reset(new DeviceThread());
-
 	std::weak_ptr<bool> alive = alive_;
-	scan_thread_->post([this, alive, driver, drvopts, done]() {
+	scan_thread().post([this, alive, driver, drvopts, done]() {
 		const vector< shared_ptr<sigrok::HardwareDevice> > found =
 			scan_devices(driver, drvopts);
 
@@ -335,12 +338,9 @@ void DeviceManager::list_serials_async(
 	if (serial_waiters_.size() > 1)
 		return;  // A listing is running, its result goes to all waiters
 
-	if (!serial_thread_)
-		serial_thread_.reset(new DeviceThread());
-
 	std::weak_ptr<bool> alive = alive_;
 	shared_ptr<sigrok::Context> context = context_;
-	serial_thread_->post([this, alive, context]() {
+	scan_thread().post([this, alive, context]() {
 		map<string, string> serials;
 		try {
 			serials = context->serials(nullptr);

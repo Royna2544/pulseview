@@ -21,7 +21,32 @@
 #include "test/test.hpp"
 #include <boost/test/unit_test.hpp>
 
+#include <QApplication>
+
+#include <libsigrokcxx/libsigrokcxx.hpp>
+
+#include "pv/logging.hpp"
+#include "pv/session.hpp"
+
 using std::ostream;
+
+std::shared_ptr<sigrok::Context> test_context()
+{
+	static int argc = 1;
+	static char arg0[] = "pulseview-test";
+	static char *argv[] = { arg0, nullptr };
+
+	if (!QApplication::instance()) {
+		qputenv("QT_QPA_PLATFORM", "offscreen");
+		new QApplication(argc, argv);
+	}
+	if (!pv::Session::sr_context) {
+		// Install the libsigrok log handler, as main() does.
+		pv::logging.init();
+		pv::Session::sr_context = sigrok::Context::create();
+	}
+	return pv::Session::sr_context;
+}
 
 ostream& operator<<(ostream& stream, const QString& str)
 {

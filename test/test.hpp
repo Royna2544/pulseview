@@ -20,9 +20,17 @@
 #ifndef PULSEVIEW_TEST_TEST_HPP
 #define PULSEVIEW_TEST_TEST_HPP
 
+#include <memory>
+
 #include <QString>
 
 using std::ostream;
+
+namespace sigrok {
+class Context;
+}
+
+std::shared_ptr<sigrok::Context> test_context();
 
 ostream& operator<<(ostream& stream, const QString& str);
 
