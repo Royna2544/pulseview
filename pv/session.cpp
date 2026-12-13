@@ -1500,6 +1500,16 @@ void Session::acquisition_proc(shared_ptr<devices::Device> device,
 		cur_samplerate_ = 0;
 	}
 
+	// Sample limit, to tell an acquisition the driver ended early
+	uint64_t limit_samples = 0;
+	try {
+		if (sr_device && sr_device->config_check(ConfigKey::LIMIT_SAMPLES,
+				sigrok::Capability::GET))
+			limit_samples = device->read_config<uint64_t>(ConfigKey::LIMIT_SAMPLES);
+	} catch (Error& e) {
+		limit_samples = 0;
+	}
+
 	out_of_memory_ = false;
 
 	{
@@ -1567,10 +1577,29 @@ void Session::acquisition_proc(shared_ptr<devices::Device> device,
 	// Optimize memory usage
 	free_unused_memory();
 
-	// Include any logged driver errors when start() or run() failed. Some
-	// drivers end the acquisition with an error without run() failing,
-	// report their errors as the acquisition's error.
-	if (!log.errors().isEmpty())
+	// Some drivers end the acquisition with an error log message while
+	// run() returns normally (e.g. fx2lafw on a FIFO overflow). Treat it
+	// as ended early when it was not stopped and did not reach its
+	// sample limit; errors logged during an acquisition that completed
+	// are not fatal.
+	bool ended_early = false;
+#ifndef ENABLE_FLOW
+	if (started) {
+		bool stop_requested;
+		{
+			lock_guard<mutex> lock(sampling_mutex_);
+			stop_requested = (capture_state_ == Stopping);
+		}
+		const uint64_t samples = (highest_segment_id_ >= 0) ?
+			get_segment_sample_count(highest_segment_id_) : 0;
+		ended_early = !stop_requested &&
+			((limit_samples == 0) || (samples < limit_samples));
+	}
+#endif
+
+	// Include any logged driver errors when start() or run() failed, or
+	// the driver ended the acquisition early
+	if (!log.errors().isEmpty() && (!error.isEmpty() || ended_early))
 		error = log.errors().join("\n") +
 			(error.isEmpty() ? QString() : "\n\n" + error);
 

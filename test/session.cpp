@@ -739,6 +739,34 @@ BOOST_AUTO_TEST_CASE(NonFatalLogErrorDoesNotFailCapture)
 	BOOST_CHECK_EQUAL(session->get_segment_sample_count(0), 10000u);
 }
 
+BOOST_AUTO_TEST_CASE(LogErrorBeforeUserStopDoesNotFailCapture)
+{
+	BOOST_REQUIRE(open_device());
+	configure(0);
+
+	// Non-fatal sr_err in a continuous capture that the user then stops
+	bool logged = false;
+	QMetaObject::Connection conn = QObject::connect(
+		session.get(), &Session::data_received, session.get(), [&]() {
+			if (!logged) {
+				logged = true;
+				pv::LogCapture::record(true, "non-fatal driver error");
+			}
+		}, Qt::DirectConnection);
+
+	QString reported;
+	session->start_capture([&](const QString msg) { reported = msg; });
+	BOOST_REQUIRE(watch.wait_for([&]() { return logged; }, 10000));
+	session->stop_capture();
+	BOOST_REQUIRE(watch.wait_for([&]() {
+		return Session::is_idle(session->get_capture_state()); }, 10000));
+	QObject::disconnect(conn);
+
+	BOOST_CHECK_EQUAL(session->get_capture_state(), Session::Stopped);
+	BOOST_CHECK(session->last_error().isEmpty());
+	BOOST_CHECK(reported.isEmpty());
+}
+
 BOOST_AUTO_TEST_CASE(RestoreReportsCompletion)
 {
 	// What Session::save_settings() writes for a hardware device, plus one
