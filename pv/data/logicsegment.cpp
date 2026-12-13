@@ -535,13 +535,25 @@ void LogicSegment::get_subsampled_edges(
 
 			// If individual samples within the limit of resolution,
 			// do a linear search for the next transition within the
-			// block
+			// block. A block can be flagged without a transition
+			// relative to last_sample (e.g. block 0 against the
+			// initial zero accumulator state), so stop at the block
+			// end and resume the mip-map search from the next block
+			// instead of scanning the rest of the range sample by
+			// sample.
 			if (min_length < MipMapScaleFactor) {
-				for (; index < end; index++) {
+				const uint64_t block_end = min(end,
+					pow2_ceil(index + 1, MipMapScalePower));
+				bool found = false;
+				for (; index < block_end; index++) {
 					const bool sample = (get_unpacked_sample(index) & sig_mask) != 0;
-					if (sample != last_sample)
+					if (sample != last_sample) {
+						found = true;
 						break;
+					}
 				}
+				if (!found)
+					continue;
 			}
 		}
 

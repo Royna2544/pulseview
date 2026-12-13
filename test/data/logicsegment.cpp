@@ -95,6 +95,44 @@ BOOST_AUTO_TEST_CASE(SurroundingEdgesMatchesScan)
 	}
 }
 
+BOOST_AUTO_TEST_CASE(FirstChangeIdleHigh)
+{
+	Logic logic(1);
+	shared_ptr<LogicSegment> seg = make_shared<LogicSegment>(logic, 0, 1, 1000000);
+	logic.push_segment(seg);
+
+	// Idle-high line: mip-map block 0 is flagged against the initial zero
+	// state although there is no transition relative to sample 0
+	const uint64_t N = 1 << 22;
+	const uint64_t Edge = 3000000;
+	vector<uint8_t> data(N, 1);
+	for (uint64_t i = Edge; i < N; i++)
+		data[i] = 0;
+	seg->append_payload(data.data(), data.size());
+
+	for (uint64_t start : { uint64_t(0), uint64_t(16), uint64_t(5), uint64_t(Edge - 16) }) {
+		vector<LogicSegment::EdgePair> edges;
+		seg->get_subsampled_edges(edges, start, N, 1.0f, 0, true);
+		BOOST_REQUIRE_EQUAL(edges.size(), 1);
+		BOOST_CHECK_EQUAL(edges[0].first, (int64_t)Edge);
+		BOOST_CHECK_EQUAL(edges[0].second, false);
+	}
+
+	vector<LogicSegment::EdgePair> edges;
+	seg->get_subsampled_edges(edges, 0, Edge, 1.0f, 0, true);
+	BOOST_CHECK(edges.empty());
+
+	edges.clear();
+	seg->get_subsampled_edges(edges, 0, N - 1, 1.0f, 0, false);
+	BOOST_REQUIRE_EQUAL(edges.size(), 3);
+	BOOST_CHECK_EQUAL(edges[1].first, (int64_t)Edge);
+
+	vector<LogicSegment::EdgePair> got;
+	seg->get_surrounding_edges(got, N - 100, 1.0f, 0, N);
+	BOOST_REQUIRE_EQUAL(got.size(), 1);
+	BOOST_CHECK_EQUAL(got[0].first, (int64_t)Edge);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #if 0
