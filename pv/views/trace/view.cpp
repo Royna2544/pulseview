@@ -648,7 +648,7 @@ void View::reset_zero_position()
 		vector<util::Timestamp> triggers = session_.get_triggers(current_segment_);
 
 		if (triggers.size() > 0)
-			zero_offset_ = triggers.front();
+			zero_offset_ = -triggers.front();
 	}
 
 	custom_zero_offset_set_ = false;
@@ -2017,7 +2017,7 @@ void View::capture_state_updated(int state)
 
 		trigger_markers_.clear();
 		if (!custom_zero_offset_set_)
-			set_zero_position(0);
+			reset_zero_position();
 
 		scale_at_acq_start_ = scale_;
 		offset_at_acq_start_ = offset_;

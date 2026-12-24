@@ -381,6 +381,7 @@ private:
 
 	/// trigger_list_ contains pairs of <segment_id, timestamp> values
 	vector< std::pair<uint32_t, util::Timestamp> > trigger_list_;
+	mutable mutex trigger_mutex_;  ///< Protects trigger_list_
 
 	mutable recursive_mutex data_mutex_;
 	shared_ptr<data::Logic> logic_data_;

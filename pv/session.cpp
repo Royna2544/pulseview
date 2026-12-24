@@ -1023,7 +1023,10 @@ void Session::start_capture(function<void (const QString)> error_handler)
 	for (const shared_ptr<data::SignalData>& d : all_signal_data_)
 		d->clear();
 
-	trigger_list_.clear();
+	{
+		lock_guard<mutex> lock(trigger_mutex_);
+		trigger_list_.clear();
+	}
 	segment_sample_count_.clear();
 
 	// Revert name back to default name (e.g. "Session 1") for real devices
@@ -1168,6 +1171,7 @@ vector<util::Timestamp> Session::get_triggers(uint32_t segment_id) const
 {
 	vector<util::Timestamp> result;
 
+	lock_guard<mutex> lock(trigger_mutex_);
 	for (const pair<uint32_t, util::Timestamp>& entry : trigger_list_)
 		if (entry.first == segment_id)
 			result.push_back(entry.second);
@@ -1977,7 +1981,10 @@ void Session::feed_in_trigger()
 
 	// TODO Create timestamp from segment start time + segment's current sample count
 	util::Timestamp timestamp = sample_count / get_samplerate();
-	trigger_list_.emplace_back(segment_id, timestamp);
+	{
+		lock_guard<mutex> lock(trigger_mutex_);
+		trigger_list_.emplace_back(segment_id, timestamp);
+	}
 	trigger_event(segment_id, timestamp);
 }
 
