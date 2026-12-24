@@ -370,7 +370,8 @@ void View::save_data_as_hex_dump(bool with_offset, bool with_ascii) const
 void View::on_selected_decoder_changed(int index)
 {
 	if (signal_)
-		disconnect(signal_, SIGNAL(new_binary_data(unsigned int, void*, unsigned int)));
+		disconnect(signal_, SIGNAL(new_binary_data(unsigned int, void*, unsigned int)),
+			this, SLOT(on_new_binary_data(unsigned int, void*, unsigned int)));
 
 	reset_data();
 

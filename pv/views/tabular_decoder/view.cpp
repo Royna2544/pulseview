@@ -452,9 +452,9 @@ void View::save_data_as_csv(unsigned int save_type) const
 void View::on_selected_decoder_changed(int index)
 {
 	if (signal_) {
-		disconnect(signal_, SIGNAL(color_changed(QColor)));
-		disconnect(signal_, SIGNAL(new_annotations()));
-		disconnect(signal_, SIGNAL(decode_reset()));
+		disconnect(signal_, SIGNAL(color_changed(QColor)), this, SLOT(on_signal_color_changed(QColor)));
+		disconnect(signal_, SIGNAL(new_annotations()), this, SLOT(on_new_annotations()));
+		disconnect(signal_, SIGNAL(decode_reset()), this, SLOT(on_decoder_reset()));
 	}
 
 	reset_data();
