@@ -91,6 +91,9 @@ public:
 
 	void update_device_list();
 
+	/// Shows the sample rate and count that the device has now
+	void update_sweep_selectors();
+
 	void set_capture_state(pv::Session::capture_state state);
 
 	void reset_device_selector();

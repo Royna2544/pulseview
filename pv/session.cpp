@@ -255,10 +255,12 @@ bool Session::data_saved() const
 
 void Session::save_setup(QSettings &settings) const
 {
-	save_trigger_settings(settings, session());
 	int i;
 	int decode_signal_count = 0;
 	int gen_signal_count = 0;
+
+	save_acquisition_settings(settings);
+	save_trigger_settings(settings, session());
 
 	// Save channels and decoders
 	for (const shared_ptr<data::SignalBase>& base : signalbases_) {
@@ -409,6 +411,63 @@ void Session::save_settings(QSettings &settings) const
 	}
 }
 
+/// The device settings that are part of a setup, and what they are saved as
+static const vector< pair<const ConfigKey*, const char*> >& acquisition_settings()
+{
+	static const vector< pair<const ConfigKey*, const char*> > entries = {
+		{ConfigKey::SAMPLERATE, "samplerate"},
+		{ConfigKey::LIMIT_SAMPLES, "sample_count"},
+	};
+	return entries;
+}
+
+void Session::save_acquisition_settings(QSettings &settings) const
+{
+	const shared_ptr<devices::HardwareDevice> device =
+		dynamic_pointer_cast<devices::HardwareDevice>(device_);
+
+	for (const auto &entry : acquisition_settings()) {
+		// The rate of a loaded file is not something to restore
+		uint64_t value = 0;
+		if (device &&
+				device->device()->config_check(entry.first, sigrok::Capability::GET) &&
+				device->device()->config_check(entry.first, sigrok::Capability::SET))
+			value = device->read_config<uint64_t>(entry.first);
+
+		if (value)
+			settings.setValue(entry.second, (qulonglong)value);
+		else
+			settings.remove(entry.second);
+	}
+}
+
+void Session::restore_acquisition_settings(QSettings &settings)
+{
+	const shared_ptr<devices::HardwareDevice> device =
+		dynamic_pointer_cast<devices::HardwareDevice>(device_);
+
+	if (!device || !is_idle(get_capture_state()))
+		return;
+
+	for (const auto &entry : acquisition_settings()) {
+		const uint64_t value = settings.value(entry.second).toULongLong();
+		if (!value || !device->device()->config_check(entry.first,
+				sigrok::Capability::SET))
+			continue;
+
+		try {
+			device->device()->config_set(entry.first,
+				Glib::Variant<guint64>::create(value));
+		} catch (const Error &e) {
+			qWarning() << "Can't restore" << entry.second << value << ":" <<
+				e.what();
+		}
+	}
+
+	if (main_bar_)
+		main_bar_->update_sweep_selectors();
+}
+
 void Session::restore_setup(QSettings &settings, bool restore_views)
 {
 	// Restore channels
@@ -417,6 +476,9 @@ void Session::restore_setup(QSettings &settings, bool restore_views)
 		base->restore_settings(settings);
 		settings.endGroup();
 	}
+
+	// The enabled channels can limit the sample rate, so this comes after them
+	restore_acquisition_settings(settings);
 
 	if (session() && device_ && device_->device()) {
 		try {

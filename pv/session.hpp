@@ -351,6 +351,9 @@ public Q_SLOTS:
 #endif
 
 private:
+	void save_acquisition_settings(QSettings &settings) const;
+	void restore_acquisition_settings(QSettings &settings);
+
 	atomic<bool> shutting_down_;
 
 	DeviceManager &device_manager_;
