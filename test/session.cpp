@@ -840,6 +840,23 @@ BOOST_AUTO_TEST_CASE(RestoreWithoutWritableTempDir)
 	BOOST_CHECK(renamed);
 }
 
+#ifdef ENABLE_DECODE
+/**
+ * A setup restored without its device creates signals while there is no
+ * libsigrok session to take the trigger from (upstream issue #105).
+ */
+BOOST_AUTO_TEST_CASE(LogicSignalWithoutDevice)
+{
+	Session session(*device_manager, "no device");
+	BOOST_REQUIRE(!session.session());
+
+	pv::views::trace::LogicSignal signal(session,
+		make_shared<pv::data::SignalBase>(nullptr,
+			pv::data::SignalBase::LogicChannel));
+	BOOST_CHECK(!session.session());
+}
+#endif
+
 BOOST_AUTO_TEST_CASE(RestoreMissingDeviceReportsFailure)
 {
 	QTemporaryFile file;

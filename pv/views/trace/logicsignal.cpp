@@ -110,7 +110,8 @@ LogicSignal::LogicSignal(pv::Session &session, shared_ptr<data::SignalBase> base
 	/* Populate this channel's trigger setting with whatever we
 	 * find in the current session trigger, if anything. */
 	trigger_match_ = nullptr;
-	if (shared_ptr<Trigger> trigger = session_.session()->trigger())
+	const shared_ptr<sigrok::Session> sr_session = session_.session();
+	if (shared_ptr<Trigger> trigger = sr_session ? sr_session->trigger() : nullptr)
 		for (auto stage : trigger->stages())
 			for (auto match : stage->matches())
 				if (match->channel() == base_->channel())
