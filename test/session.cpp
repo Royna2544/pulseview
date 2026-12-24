@@ -22,16 +22,19 @@
 #include <limits>
 #include <list>
 #include <memory>
+#include <set>
 #include <thread>
 #include <vector>
 
 #include <boost/test/unit_test.hpp>
 
 #include <QApplication>
+#include <QComboBox>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QImage>
+#include <QMainWindow>
 #include <QMouseEvent>
 #include <QSettings>
 #include <QTemporaryDir>
@@ -65,7 +68,9 @@
 
 #ifdef ENABLE_DECODE
 #include "pv/data/decodesignal.hpp"
+#include "pv/data/decode/decoder.hpp"
 #include "pv/data/decode/row.hpp"
+#include "pv/views/decoder_binary/view.hpp"
 #include "pv/views/trace/logicsignal.hpp"
 #endif
 
@@ -355,6 +360,31 @@ BOOST_AUTO_TEST_CASE(SaveCancel)
 	BOOST_CHECK(!session->data_saved());
 }
 
+BOOST_AUTO_TEST_CASE(SaveToFullDisk)
+{
+	if (device->hardware_device()->driver()->name() != "demo")
+		return;
+	if (!QFile::exists("/dev/full"))
+		return;
+
+	capture_random(100000);
+
+	pv::StoreSession store("/dev/full",
+		Session::sr_context->output_formats()["csv"],
+		std::map<std::string, Glib::VariantBase>(), std::make_pair(0, 0), *session);
+
+	bool successful = false;
+	QObject::connect(&store, &pv::StoreSession::store_successful,
+		[&]() { successful = true; });
+	BOOST_REQUIRE_MESSAGE(store.start(), store.error().toStdString());
+	store.wait();
+	watch.wait_for([]() { return false; }, 50);
+
+	BOOST_TEST_MESSAGE("SaveToFullDisk: " << store.error().toStdString());
+	BOOST_CHECK(!store.error().isEmpty());
+	BOOST_CHECK(!successful);
+}
+
 BOOST_AUTO_TEST_CASE(SaveDialogClose)
 {
 	if (device->hardware_device()->driver()->name() != "demo")
@@ -467,6 +497,36 @@ BOOST_AUTO_TEST_CASE(AsyncScan)
 	for (const auto& d : found)
 		BOOST_CHECK(std::find(device_manager->devices().begin(),
 			device_manager->devices().end(), d) != device_manager->devices().end());
+}
+
+BOOST_AUTO_TEST_CASE(ScanKeepsOpenDevice)
+{
+	BOOST_REQUIRE(open_device());
+
+	auto scan = [&]() {
+		bool done = false;
+		device_manager->driver_scan_async(device->hardware_device()->driver(), {},
+			[&](std::list< shared_ptr<pv::devices::HardwareDevice> >) {
+				done = true;
+			});
+		BOOST_REQUIRE(watch.wait_for([&]() { return done; }, 30000));
+	};
+	auto listed = [&]() {
+		const auto& devices = device_manager->devices();
+		return std::count(devices.begin(), devices.end(), device);
+	};
+
+	// It may not even be found again while a session has it open
+	scan();
+	BOOST_CHECK_EQUAL(listed(), 1);
+	BOOST_CHECK(session->device() == device);
+
+	// Once it isn't used any more, the scan replaces it
+	const size_t count = device_manager->devices().size();
+	session.reset();
+	scan();
+	BOOST_CHECK_EQUAL(listed(), 0);
+	BOOST_CHECK(device_manager->devices().size() <= count);
 }
 
 BOOST_AUTO_TEST_CASE(ScanOutlivedByCompletion)
@@ -802,6 +862,128 @@ BOOST_AUTO_TEST_CASE(RestoreReportsCompletion)
 	BOOST_TEST_MESSAGE("RestoreReportsCompletion: max GUI stall " << watch.max_gap_ms() << " ms");
 }
 
+BOOST_AUTO_TEST_CASE(SetupHasRateCountAndTrigger)
+{
+	if (device->hardware_device()->driver()->name() != "demo")
+		return;
+
+	BOOST_REQUIRE(open_device());
+	auto view = make_shared<pv::views::trace::View>(*session, true, nullptr);
+	session->register_view(view);
+	auto bar = make_shared<pv::toolbars::MainBar>(*session, nullptr, view.get());
+	session->set_main_bar(bar);
+
+	const shared_ptr<sigrok::Device> sr_dev = device->device();
+	auto set = [&](const sigrok::ConfigKey *key, uint64_t value) {
+		sr_dev->config_set(key, Glib::Variant<guint64>::create(value));
+	};
+	auto set_trigger = [&](const sigrok::TriggerMatchType *type) {
+		auto trigger = Session::sr_context->create_trigger("t");
+		trigger->add_stage()->add_match(sr_dev->channels().at(0), type);
+		session->set_trigger(trigger);
+	};
+
+	QTemporaryDir dir;
+	BOOST_REQUIRE(dir.isValid());
+	const QString file = dir.filePath("setup.pvs");
+
+	set(sigrok::ConfigKey::SAMPLERATE, 5000000);
+	set(sigrok::ConfigKey::LIMIT_SAMPLES, 20000);
+	set_trigger(sigrok::TriggerMatchType::FALLING);
+	{
+		QSettings settings(file, QSettings::IniFormat);
+		session->save_setup(settings);
+	}
+
+	set(sigrok::ConfigKey::SAMPLERATE, 200000);
+	set(sigrok::ConfigKey::LIMIT_SAMPLES, 1000000);
+	set_trigger(sigrok::TriggerMatchType::RISING);
+	{
+		QSettings settings(file, QSettings::IniFormat);
+		session->restore_setup(settings, false);
+	}
+
+	BOOST_CHECK_EQUAL(device->read_config<uint64_t>(
+		sigrok::ConfigKey::SAMPLERATE), 5000000u);
+	BOOST_CHECK_EQUAL(device->read_config<uint64_t>(
+		sigrok::ConfigKey::LIMIT_SAMPLES), 20000u);
+	BOOST_REQUIRE(session->session()->trigger());
+	BOOST_CHECK(session->session()->trigger()->stages().at(0)->matches().at(0)
+		->type() == sigrok::TriggerMatchType::FALLING);
+
+	// The toolbar doesn't set them back when it's used
+	bar->update_sweep_selectors();
+	BOOST_CHECK_EQUAL(device->read_config<uint64_t>(
+		sigrok::ConfigKey::LIMIT_SAMPLES), 20000u);
+
+	// Setups from before, without these settings, leave the device alone
+	QSettings empty(dir.filePath("empty.pvs"), QSettings::IniFormat);
+	session->restore_setup(empty, false);
+	BOOST_CHECK_EQUAL(device->read_config<uint64_t>(
+		sigrok::ConfigKey::SAMPLERATE), 5000000u);
+	BOOST_CHECK(session->session()->trigger());
+
+	session->deregister_view(view);
+}
+
+BOOST_AUTO_TEST_CASE(TriggerIsZeroTime)
+{
+	if (device->hardware_device()->driver()->name() != "demo")
+		return;
+
+	pv::GlobalSettings settings;
+	const QVariant old = settings.value(
+		pv::GlobalSettings::Key_View_TriggerIsZeroTime);
+	settings.setValue(pv::GlobalSettings::Key_View_TriggerIsZeroTime, true);
+
+	BOOST_REQUIRE(open_device());
+	auto view = make_shared<pv::views::trace::View>(*session, true, nullptr);
+	session->register_view(view);
+	// As in MainWindow
+	QObject::connect(session.get(), SIGNAL(trigger_event(int, util::Timestamp)),
+		view.get(), SLOT(trigger_event(int, util::Timestamp)));
+
+	const shared_ptr<sigrok::Device> sr_dev = device->device();
+	for (auto& entry : sr_dev->channel_groups())
+		if (entry.first == "Logic")
+			entry.second->config_set(sigrok::ConfigKey::PATTERN_MODE,
+				Glib::Variant<Glib::ustring>::create("random"));
+	configure(100000);
+	sr_dev->config_set(sigrok::ConfigKey::CAPTURE_RATIO,
+		Glib::Variant<guint64>::create(20));
+	auto trigger = Session::sr_context->create_trigger("t");
+	trigger->add_stage()->add_match(sr_dev->channels().at(0),
+		sigrok::TriggerMatchType::RISING);
+	session->set_trigger(trigger);
+
+	auto capture = [&]() {
+		session->start_capture([](const QString) {});
+		BOOST_REQUIRE(watch.wait_for([&]() {
+			return Session::is_idle(session->get_capture_state()); }, 30000));
+		watch.wait_for([]() { return false; }, 50);
+		BOOST_REQUIRE(!session->get_triggers(0).empty());
+	};
+
+	for (int i = 0; i < 2; i++) {
+		capture();
+		BOOST_TEST_MESSAGE("TriggerIsZeroTime: trigger at "
+			<< session->get_triggers(0).front() << " s");
+		BOOST_CHECK_EQUAL(view->zero_offset(), -session->get_triggers(0).front());
+	}
+
+	// A zero point set by hand stays until it is reset
+	view->set_zero_position(pv::util::Timestamp("0.001"));
+	const pv::util::Timestamp by_hand = view->zero_offset();
+	BOOST_CHECK_EQUAL(by_hand, pv::util::Timestamp("-0.001"));
+	capture();
+	BOOST_CHECK_EQUAL(view->zero_offset(), by_hand);
+	view->reset_zero_position();
+	BOOST_CHECK_EQUAL(view->zero_offset(), -session->get_triggers(0).front());
+
+	session->deregister_view(view);
+	settings.setValue(pv::GlobalSettings::Key_View_TriggerIsZeroTime, old);
+}
+
 BOOST_AUTO_TEST_CASE(RestoreWithoutWritableTempDir)
 {
 	QTemporaryFile file;
@@ -923,6 +1105,54 @@ struct DecodeFixture : public SessionFixture
 				"        raise RuntimeError('boom')\n");
 			pd_py.close();
 
+			const QString pd2_dir = extra_pd_dir.filePath("shuffled_ann");
+			BOOST_REQUIRE(QDir().mkpath(pd2_dir));
+			QFile init2_py(pd2_dir + "/__init__.py");
+			BOOST_REQUIRE(init2_py.open(QIODevice::WriteOnly));
+			init2_py.write("from .pd import Decoder\n");
+			init2_py.close();
+
+			QFile pd2_py(pd2_dir + "/pd.py");
+			BOOST_REQUIRE(pd2_py.open(QIODevice::WriteOnly));
+			pd2_py.write(
+				"import random\n"
+				"import sigrokdecode as srd\n"
+				"class Decoder(srd.Decoder):\n"
+				"    api_version = 3\n"
+				"    id = 'shuffled_ann'\n"
+				"    name = 'ShuffledAnn'\n"
+				"    longname = 'Shuffled annotations'\n"
+				"    desc = 'Emits annotations out of order, and binary data.'\n"
+				"    license = 'gplv2+'\n"
+				"    inputs = ['logic']\n"
+				"    outputs = []\n"
+				"    tags = ['Util']\n"
+				"    channels = ({'id': 'd0', 'name': 'D0', 'desc': 'D0'},)\n"
+				"    options = ({'id': 'seed', 'desc': 'Seed', 'default': 1},)\n"
+				"    annotations = (('a', 'A'), ('b', 'B'), ('c', 'C'))\n"
+				"    annotation_rows = (('ra', 'RA', (0,)), ('rb', 'RB', (1, 2)))\n"
+				"    binary = (('raw', 'Raw data'),)\n"
+				"    def reset(self):\n"
+				"        pass\n"
+				"    def start(self):\n"
+				"        self.out_ann = self.register(srd.OUTPUT_ANN)\n"
+				"        self.out_bin = self.register(srd.OUTPUT_BINARY)\n"
+				"    def decode(self):\n"
+				"        rnd = random.Random(self.options['seed'])\n"
+				"        for i in range(3000):\n"
+				"            ss = rnd.randrange(700)\n"
+				"            if rnd.random() < 0.7:\n"
+				"                ss = i // 5\n"
+				"            es = ss + rnd.randrange(1, 9)\n"
+				"            cls = rnd.randrange(3)\n"
+				"            self.put(ss, es, self.out_ann, [cls, ['%d/%d' % (cls, i)]])\n"
+				"            self.put(ss, es, self.out_bin, [0, bytes([i & 255] * 4)])\n"
+				"            if i % 500 == 499:\n"
+				"                self.wait({'skip': 500})\n"
+				"        while True:\n"
+				"            self.wait({'skip': 1000})\n");
+			pd2_py.close();
+
 			BOOST_REQUIRE(srd_init(extra_pd_dir.path().toUtf8().constData()) == SRD_OK);
 			srd_decoder_load_all();
 			srd_ready = true;
@@ -946,6 +1176,24 @@ struct DecodeFixture : public SessionFixture
 			if (i < 4 && i < logic.size()) {
 				ds->assign_signal(ch.id, logic[i]);
 				i++;
+			}
+
+		return ds;
+	}
+
+	/// Adds the decoder with this id on the first logic channel.
+	shared_ptr<pv::data::DecodeSignal> add_decoder(const char *id)
+	{
+		const srd_decoder *dec = srd_decoder_get_by_id(id);
+		BOOST_REQUIRE(dec);
+
+		shared_ptr<pv::data::DecodeSignal> ds = session->add_decode_signal();
+		ds->stack_decoder(dec, false);
+
+		for (auto& sb : session->signalbases())
+			if (sb->type() == pv::data::SignalBase::LogicChannel) {
+				ds->assign_signal(0, sb);
+				break;
 			}
 
 		return ds;
@@ -1056,17 +1304,7 @@ BOOST_AUTO_TEST_CASE(ErrorPreservesAnnotations)
 
 	capture_random(10000);
 
-	const srd_decoder *dec = srd_decoder_get_by_id("fail_after_ann");
-	BOOST_REQUIRE(dec);
-
-	shared_ptr<pv::data::DecodeSignal> ds = session->add_decode_signal();
-	ds->stack_decoder(dec, false);
-
-	for (auto& sb : session->signalbases())
-		if (sb->type() == pv::data::SignalBase::LogicChannel) {
-			ds->assign_signal(0, sb);
-			break;
-		}
+	shared_ptr<pv::data::DecodeSignal> ds = add_decoder("fail_after_ann");
 
 	ds->begin_decode();
 	BOOST_REQUIRE(watch.wait_for([&]() {
@@ -1078,6 +1316,99 @@ BOOST_AUTO_TEST_CASE(ErrorPreservesAnnotations)
 	BOOST_TEST_MESSAGE("ErrorPreservesAnnotations: " << annotations
 		<< " annotations kept before error: " << ds->get_error_message().toStdString());
 	BOOST_CHECK_EQUAL(annotations, 1u);
+}
+
+BOOST_AUTO_TEST_CASE(AnnotationOrder)
+{
+	if (device->hardware_device()->driver()->name() != "demo")
+		return;
+
+	capture_random(10000);
+
+	shared_ptr<pv::data::DecodeSignal> ds = add_decoder("shuffled_ann");
+
+	for (int seed = 1; seed <= 5; seed++) {
+		ds->decoder_stack().front()->set_option("seed",
+			g_variant_new_int64(seed));
+		ds->begin_decode();
+		BOOST_REQUIRE(watch.wait_for([&]() { return decode_done(ds, 10000); }, 30000));
+
+		std::set<const pv::data::decode::Annotation*> in_rows;
+		for (const pv::data::decode::Row* row : ds->get_rows()) {
+			std::deque<const pv::data::decode::Annotation*> anns;
+			ds->get_annotation_subset(anns, row, 0, 0, 10000);
+			in_rows.insert(anns.begin(), anns.end());
+		}
+		BOOST_CHECK_EQUAL(in_rows.size(), 3000u);
+
+		// Every annotation is listed once, sorted by start and length
+		const auto* all = ds->get_all_annotations_by_segment(0);
+		BOOST_REQUIRE(all);
+		BOOST_CHECK_EQUAL(all->size(), 3000u);
+		const std::set<const pv::data::decode::Annotation*> listed(
+			all->begin(), all->end());
+		BOOST_CHECK(listed == in_rows);
+		if (listed != in_rows)
+			continue;
+
+		size_t unsorted = 0;
+		for (size_t i = 1; i < all->size(); i++) {
+			const auto *a = (*all)[i - 1], *b = (*all)[i];
+			if ((a->start_sample() > b->start_sample()) ||
+				((a->start_sample() == b->start_sample()) &&
+					(a->length() < b->length())))
+				unsorted++;
+		}
+		BOOST_CHECK_EQUAL(unsorted, 0u);
+	}
+}
+
+BOOST_AUTO_TEST_CASE(BinaryViewWhileDecoding)
+{
+	if (device->hardware_device()->driver()->name() != "demo")
+		return;
+
+	capture_random(10000);
+
+	QMainWindow window;
+	auto view = make_shared<pv::views::decoder_binary::View>(*session, false, &window);
+	session->register_view(view);
+	view->setParent(nullptr);
+	view->resize(800, 600);
+	view->show();
+
+	shared_ptr<pv::data::DecodeSignal> ds = add_decoder("shuffled_ann");
+	ds->begin_decode();
+	BOOST_REQUIRE(watch.wait_for([&]() { return decode_done(ds, 10000); }, 30000));
+
+	QComboBox *decoders = window.findChildren<QComboBox*>().front();
+	BOOST_REQUIRE(decoders->count() > 0);
+	watch.wait_for([]() { return false; }, 300);
+	const QImage first = view->grab().toImage();
+
+	// Paint it at any time while the decoder starts over
+	for (int i = 0; i < 20; i++) {
+		ds->begin_decode();
+		for (int k = 0; k < 5; k++) {
+			view->grab();
+			watch.wait_for([]() { return false; }, i % 4);
+		}
+	}
+	BOOST_REQUIRE(watch.wait_for([&]() { return decode_done(ds, 10000); }, 30000));
+	watch.wait_for([]() { return false; }, 300);
+
+	// The same data must be shown the same way
+	BOOST_CHECK(view->grab().toImage() == first);
+	const QString out = qEnvironmentVariable("PV_TEST_IMAGE_DIR");
+	if (!out.isEmpty())
+		first.save(out + "/binary.png");
+
+	std::vector<uint8_t> data;
+	ds->get_merged_binary_data_chunks_by_offset(0,
+		ds->decoder_stack().front().get(), 0, 0, 1000000, &data);
+	BOOST_CHECK_EQUAL(data.size(), 12000u);
+
+	session->deregister_view(view);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
