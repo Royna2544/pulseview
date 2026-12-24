@@ -228,7 +228,9 @@ srd_decoder_inst* Decoder::create_decoder_inst(srd_session *session)
 		if (!ch->assigned_signal)
 			continue;
 
-		init_pin_states->data[ch->id] = ch->initial_pin_state;
+		// The pin states are indexed by this decoder's own channel order,
+		// not by the channel ID, which counts through the whole stack
+		init_pin_states->data[ch->pdch_->order] = ch->initial_pin_state;
 
 		GVariant *const gvar = g_variant_new_int32(ch->bit_id);  // bit_id = bit position
 		g_variant_ref_sink(gvar);
@@ -261,7 +263,7 @@ vector<Row*> Decoder::get_rows()
 
 Row* Decoder::get_row_by_id(size_t id)
 {
-	if (id > rows_.size())
+	if (id >= rows_.size())
 		return nullptr;
 
 	return &(rows_[id]);

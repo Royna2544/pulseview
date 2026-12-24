@@ -367,7 +367,7 @@ vector<LogicSegment::EdgePair> LogicSignal::get_nearest_level_changes(uint64_t s
 	vector<LogicSegment::EdgePair> edges;
 
 	segment->get_surrounding_edges(edges, sample_pos,
-		samples_per_pixel / Oversampling, base_->index());
+		samples_per_pixel / Oversampling, base_->logic_bit_index());
 
 	if (edges.empty())
 		return vector<LogicSegment::EdgePair>();
@@ -618,7 +618,7 @@ const QIcon* LogicSignal::get_icon(const char *path)
 		icon_cache_.insert(path, icon);
 	}
 
-	return icon_cache_.take(path);
+	return icon_cache_.object(path);
 }
 
 const QPixmap* LogicSignal::get_pixmap(const char *path)
@@ -628,7 +628,7 @@ const QPixmap* LogicSignal::get_pixmap(const char *path)
 		pixmap_cache_.insert(path, pixmap);
 	}
 
-	return pixmap_cache_.take(path);
+	return pixmap_cache_.object(path);
 }
 
 void LogicSignal::update_logic_level_offsets()
