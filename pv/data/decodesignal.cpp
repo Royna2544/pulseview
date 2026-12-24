@@ -22,6 +22,8 @@
 #include <cstring>
 #include <forward_list>
 #include <limits>
+#include <unordered_map>
+#include <utility>
 
 #include <QDebug>
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
@@ -43,8 +45,10 @@ using std::lock_guard;
 using std::make_shared;
 using std::min;
 using std::out_of_range;
+using std::pair;
 using std::shared_ptr;
 using std::unique_lock;
+using std::unordered_map;
 using pv::data::decode::AnnotationBlock;
 using pv::data::decode::AnnotationClass;
 using pv::data::decode::DecodeChannel;
@@ -1758,66 +1762,55 @@ unique_lock<mutex> DecodeSignal::lock_output_for_reading() const
 void DecodeSignal::insert_annotation(const PendingAnnotation& p)
 {
 	RowData& row_data = *p.row_data;
-
-	// Add the annotation to the row
-	const Annotation* ann = row_data.emplace_annotation(p.start_sample,
-		p.end_sample, p.texts, p.ann_class_id);
-
-	// We insert the annotation into the global annotation list in a way so that
-	// the annotation list is sorted by start sample and length. Otherwise, we'd
-	// have to sort the model, which is expensive
+	const deque<Annotation>& row_anns = row_data.annotations();
 	deque<const Annotation*>& all_annotations = p.segment->all_annotations;
 
-	if (all_annotations.empty()) {
-		all_annotations.emplace_back(ann);
-	} else {
-		const uint64_t new_ann_len = (p.end_sample - p.start_sample);
-		bool ann_has_earlier_start = (p.start_sample < all_annotations.back()->start_sample());
-		bool ann_is_longer = (new_ann_len >
-			(all_annotations.back()->end_sample() - all_annotations.back()->start_sample()));
-
-		if (ann_has_earlier_start && ann_is_longer) {
-			bool ann_has_same_start;
-			auto it = all_annotations.end();
-
-			do {
-				it--;
-				ann_has_earlier_start = (p.start_sample < (*it)->start_sample());
-				ann_has_same_start = (p.start_sample == (*it)->start_sample());
-				ann_is_longer = (new_ann_len > (*it)->length());
-			} while ((ann_has_earlier_start || (ann_has_same_start && ann_is_longer)) && (it != all_annotations.begin()));
-
-			// Allow inserting at the front
-			if (it != all_annotations.begin())
-				it++;
-
-			all_annotations.emplace(it, ann);
-		} else
-			all_annotations.emplace_back(ann);
+	// The global annotation list is kept sorted by start sample and length,
+	// longer ones first. Otherwise, we'd have to sort the model, which is
+	// expensive. The place must be found before adding the annotation to the
+	// row, see below.
+	const uint64_t new_ann_len = p.end_sample - p.start_sample;
+	auto all_it = all_annotations.end();
+	while (all_it != all_annotations.begin()) {
+		const Annotation* prev = *(all_it - 1);
+		if ((prev->start_sample() < p.start_sample) ||
+			((prev->start_sample() == p.start_sample) &&
+				(prev->length() >= new_ann_len)))
+			break;
+		all_it--;
 	}
 
-	// When emplace_annotation() inserts instead of appends an annotation,
-	// the pointers in all_annotations that follow the inserted annotation and
-	// point to annotations for this row are off by one and must be updated
-	if (&(row_data.annotations().back()) != ann) {
-		// Search backwards until we find the annotation we just added
-		auto row_it = row_data.annotations().end();
-		auto all_it = all_annotations.end();
-		do {
-			all_it--;
-			if ((*all_it)->row_data() == &row_data)
-				row_it--;
-		} while (&(*row_it) != ann);
+	// The row is sorted by start sample only
+	const size_t row_size = row_anns.size();
+	size_t row_pos = row_size;
+	while ((row_pos > 0) && (row_anns[row_pos - 1].start_sample() > p.start_sample))
+		row_pos--;
 
-		// Update the annotation addresses for this row's annotations until the end
-		do {
-			if ((*all_it)->row_data() == &row_data) {
-				*all_it = &(*row_it);
-				row_it++;
-			}
-			all_it++;
-		} while (all_it != all_annotations.end());
+	// Unless the annotation is appended to the row, the row's annotations on
+	// one side of it move by one: the fewer ones, but that is up to the
+	// implementation of deque. Remember where the list points to them.
+	unordered_map<const Annotation*, size_t> moved;
+	if (row_pos < row_size)
+		for (size_t i = (row_pos <= row_size / 2) ? 0 : row_pos; i < row_size; i++)
+			moved.emplace(&row_anns[i], i);
+
+	all_it = all_annotations.emplace(all_it, nullptr);
+
+	vector< pair<const Annotation**, size_t> > updates;
+	for (auto it = all_annotations.end(); updates.size() < moved.size(); ) {
+		it--;
+		const auto entry = moved.find(*it);
+		if (entry != moved.end())
+			updates.emplace_back(&(*it), entry->second);
 	}
+
+	*all_it = row_data.emplace_annotation(p.start_sample, p.end_sample,
+		p.texts, p.ann_class_id);
+	assert(*all_it == &row_anns[row_pos]);
+
+	for (const auto& update : updates)
+		*update.first = &row_anns[(update.second < row_pos) ?
+			update.second : (update.second + 1)];
 }
 
 void DecodeSignal::binary_callback(srd_proto_data *pdata, void *decode_signal)
