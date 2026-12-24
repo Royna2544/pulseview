@@ -50,7 +50,6 @@ using std::vector;
 using Glib::VariantBase;
 
 using sigrok::ConfigKey;
-using sigrok::Error;
 using sigrok::OutputFormat;
 using sigrok::OutputFlag;
 
@@ -88,6 +87,16 @@ const QString& StoreSession::error() const
 {
 	lock_guard<mutex> lock(mutex_);
 	return error_;
+}
+
+QString StoreSession::error_text(const std::exception& error) const
+{
+	// The text of stream errors says nothing about what happened
+	if (dynamic_cast<const ios_base::failure*>(&error))
+		return tr("File %1 could not be written to.").arg(
+			QString::fromStdString(file_name_));
+
+	return tr("Error while saving: ") + error.what();
 }
 
 bool StoreSession::start()
@@ -175,9 +184,12 @@ bool StoreSession::start()
 
 		map<string, Glib::VariantBase> options = options_;
 
-		if (!output_format_->test_flag(OutputFlag::INTERNAL_IO_HANDLING))
+		if (!output_format_->test_flag(OutputFlag::INTERNAL_IO_HANDLING)) {
+			// Report write errors like a full disk, too
+			output_stream_.exceptions(ios_base::badbit | ios_base::failbit);
 			output_stream_.open(file_name_, ios_base::binary |
 					ios_base::trunc | ios_base::out);
+		}
 
 		output_ = output_format_->create_output(file_name_, device, options);
 		auto meta = context->create_meta_packet(
@@ -187,13 +199,13 @@ bool StoreSession::start()
 
 		auto header = context->create_header_packet(session_.get_acquisition_start_time());
 		output_->receive(header);
-	} catch (Error& error) {
-		error_ = tr("Error while saving: ") + error.what();
+
+		thread_ = std::thread(&StoreSession::store_proc, this,
+			achannel_list, asegment_list, lsegment);
+	} catch (const std::exception& error) {
+		error_ = error_text(error);
 		return false;
 	}
-
-	thread_ = std::thread(&StoreSession::store_proc, this,
-		achannel_list, asegment_list, lsegment);
 
 	// Save session setup if we're saving to srzip and the user wants it
 	GlobalSettings settings;
@@ -265,37 +277,33 @@ void StoreSession::store_proc(vector< shared_ptr<data::SignalBase> > achannel_li
 				shared_ptr<sigrok::Channel> achannel = (achannel_list.at(i))->channel();
 				shared_ptr<data::AnalogSegment> asegment = asegment_list.at(i);
 
-				float *adata = new float[packet_len];
-				asegment->get_samples(start_sample_, start_sample_ + packet_len, adata);
+				vector<float> adata(packet_len);
+				asegment->get_samples(start_sample_, start_sample_ + packet_len, adata.data());
 
 				auto analog = context->create_analog_packet(
 					vector<shared_ptr<sigrok::Channel> >{achannel},
-					(float *)adata, packet_len,
+					adata.data(), packet_len,
 					sigrok::Quantity::VOLTAGE, sigrok::Unit::VOLT,
 					vector<const sigrok::QuantityFlag *>());
 				const string adata_str = output_->receive(analog);
 
 				if (output_stream_.is_open())
 					output_stream_ << adata_str;
-
-				delete[] adata;
 			}
 
 			if (lsegment) {
 				const size_t data_size = packet_len * lunit_size;
-				uint8_t* ldata = new uint8_t[data_size];
-				lsegment->get_samples(start_sample_, start_sample_ + packet_len, ldata);
+				vector<uint8_t> ldata(data_size);
+				lsegment->get_samples(start_sample_, start_sample_ + packet_len, ldata.data());
 
-				auto logic = context->create_logic_packet((void*)ldata, data_size, lunit_size);
+				auto logic = context->create_logic_packet(ldata.data(), data_size, lunit_size);
 				const string ldata_str = output_->receive(logic);
 
 				if (output_stream_.is_open())
 					output_stream_ << ldata_str;
-
-				delete[] ldata;
 			}
-		} catch (Error& error) {
-			error_ = tr("Error while saving: ") + error.what();
+		} catch (const std::exception& error) {
+			error_ = error_text(error);
 			break;
 		}
 
@@ -305,24 +313,35 @@ void StoreSession::store_proc(vector< shared_ptr<data::SignalBase> > achannel_li
 	}
 
 	try {
-		auto dfend = context->create_end_packet();
-		const string ldata_str = output_->receive(dfend);
-		if (output_stream_.is_open())
-			output_stream_ << ldata_str;
-	} catch (Error& error) {
-		error_ = tr("Error while saving: ") + error.what();
+		if (error_.isEmpty()) {
+			auto dfend = context->create_end_packet();
+			const string ldata_str = output_->receive(dfend);
+			if (output_stream_.is_open())
+				output_stream_ << ldata_str;
+		}
+	} catch (const std::exception& error) {
+		error_ = error_text(error);
 	}
 
-	// Zeroing the progress variables indicates completion
-	units_stored_ = unit_count_ = 0;
+	// Finish writing before telling anyone that the data is saved: the last
+	// data may only be written now, and that can fail, too
+	output_.reset();
+	if (output_stream_.is_open()) {
+		try {
+			output_stream_.close();
+		} catch (const std::exception& error) {
+			if (error_.isEmpty())
+				error_ = error_text(error);
+		}
+	}
 
 	// A cancelled or failed save leaves the data unsaved
 	if (!interrupt_ && error_.isEmpty())
 		store_successful();
-	progress_updated();
 
-	output_.reset();
-	output_stream_.close();
+	// Zeroing the progress variables indicates completion
+	units_stored_ = unit_count_ = 0;
+	progress_updated();
 
 	finished();
 }

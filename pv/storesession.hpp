@@ -27,6 +27,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <exception>
 #include <thread>
 
 #include <glibmm/variant.h>
@@ -85,6 +86,8 @@ public:
 	void cancel();
 
 private:
+	QString error_text(const std::exception& error) const;
+
 	void store_proc(vector< shared_ptr<data::SignalBase> > achannel_list,
 		vector< shared_ptr<pv::data::AnalogSegment> > asegment_list,
 		shared_ptr<pv::data::LogicSegment> lsegment);
