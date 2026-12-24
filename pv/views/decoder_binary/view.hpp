@@ -77,6 +77,7 @@ public:
 private:
 	void reset_data();
 	void update_data();
+	void clear_data();
 
 	void save_data() const;
 	void save_data_as_hex_dump(bool with_offset=false, bool with_ascii=false) const;
@@ -111,6 +112,10 @@ private:
 	const data::decode::Decoder *decoder_;
 	uint32_t bin_class_id_;
 	bool binary_data_exists_;
+
+	/// What hex_view_ shows. This is our own copy, the decoder's data grows
+	/// on the decode thread and is gone when it is started again.
+	data::DecodeBinaryClass binary_data_ = {nullptr, nullptr, {}};
 };
 
 } // namespace decoder_binary

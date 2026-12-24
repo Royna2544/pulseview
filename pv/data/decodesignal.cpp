@@ -646,19 +646,26 @@ void DecodeSignal::get_annotation_subset(deque<const Annotation*> &dest,
 		get_annotation_subset(dest, row, segment_id, start_sample, end_sample);
 }
 
+const DecodeBinaryClass* DecodeSignal::find_binary_class(uint32_t segment_id,
+	const Decoder* dec, uint32_t bin_class_id) const
+{
+	if (segment_id >= segments_.size())
+		return nullptr;
+
+	for (const DecodeBinaryClass& bc : segments_[segment_id].binary_classes)
+		if ((bc.decoder == dec) && (bc.info->bin_class_id == bin_class_id))
+			return &bc;
+
+	return nullptr;
+}
+
 uint32_t DecodeSignal::get_binary_data_chunk_count(uint32_t segment_id,
 	const Decoder* dec, uint32_t bin_class_id) const
 {
-	if ((segments_.size() == 0) || (segment_id >= segments_.size()))
-		return 0;
+	unique_lock<mutex> lock = lock_output_for_reading();
 
-	const DecodeSegment *segment = &(segments_[segment_id]);
-
-	for (const DecodeBinaryClass& bc : segment->binary_classes)
-		if ((bc.decoder == dec) && (bc.info->bin_class_id == bin_class_id))
-			return bc.chunks.size();
-
-	return 0;
+	const DecodeBinaryClass* bc = find_binary_class(segment_id, dec, bin_class_id);
+	return bc ? bc->chunks.size() : 0;
 }
 
 void DecodeSignal::get_binary_data_chunk(uint32_t segment_id,
@@ -684,15 +691,12 @@ void DecodeSignal::get_merged_binary_data_chunks_by_sample(uint32_t segment_id,
 {
 	assert(dest != nullptr);
 
-	if (segment_id >= segments_.size())
+	unique_lock<mutex> lock = lock_output_for_reading();
+
+	const DecodeBinaryClass* bin_class =
+		find_binary_class(segment_id, dec, bin_class_id);
+	if (!bin_class)
 		return;
-
-	const DecodeSegment *segment = &(segments_[segment_id]);
-
-	const DecodeBinaryClass* bin_class = nullptr;
-	for (const DecodeBinaryClass& bc : segment->binary_classes)
-		if ((bc.decoder == dec) && (bc.info->bin_class_id == bin_class_id))
-			bin_class = &bc;
 
 	// Determine overall size before copying to resize dest vector only once
 	uint64_t size = 0;
@@ -724,15 +728,12 @@ void DecodeSignal::get_merged_binary_data_chunks_by_offset(uint32_t segment_id,
 {
 	assert(dest != nullptr);
 
-	if (segment_id >= segments_.size())
+	unique_lock<mutex> lock = lock_output_for_reading();
+
+	const DecodeBinaryClass* bin_class =
+		find_binary_class(segment_id, dec, bin_class_id);
+	if (!bin_class)
 		return;
-
-	const DecodeSegment *segment = &(segments_[segment_id]);
-
-	const DecodeBinaryClass* bin_class = nullptr;
-	for (const DecodeBinaryClass& bc : segment->binary_classes)
-		if ((bc.decoder == dec) && (bc.info->bin_class_id == bin_class_id))
-			bin_class = &bc;
 
 	// Determine overall size before copying to resize dest vector only once
 	uint64_t size = 0;
@@ -759,19 +760,16 @@ void DecodeSignal::get_merged_binary_data_chunks_by_offset(uint32_t segment_id,
 	}
 }
 
-const DecodeBinaryClass* DecodeSignal::get_binary_data_class(uint32_t segment_id,
-	const Decoder* dec, uint32_t bin_class_id) const
+void DecodeSignal::get_new_binary_data_chunks(uint32_t segment_id,
+	const Decoder* dec, uint32_t bin_class_id,
+	deque<DecodeBinaryDataChunk> &dest) const
 {
-	if (segment_id >= segments_.size())
-		return nullptr;
+	unique_lock<mutex> lock = lock_output_for_reading();
 
-	const DecodeSegment *segment = &(segments_[segment_id]);
-
-	for (const DecodeBinaryClass& bc : segment->binary_classes)
-		if ((bc.decoder == dec) && (bc.info->bin_class_id == bin_class_id))
-			return &bc;
-
-	return nullptr;
+	const DecodeBinaryClass* bc = find_binary_class(segment_id, dec, bin_class_id);
+	if (bc && (bc->chunks.size() > dest.size()))
+		dest.insert(dest.end(), bc->chunks.begin() + dest.size(),
+			bc->chunks.end());
 }
 
 const deque<const Annotation*>* DecodeSignal::get_all_annotations_by_segment(
@@ -1859,12 +1857,13 @@ void DecodeSignal::binary_callback(srd_proto_data *pdata, void *decode_signal)
 	}
 
 	// Add the data chunk
-	bin_class->chunks.emplace_back();
-	DecodeBinaryDataChunk* chunk = &(bin_class->chunks.back());
-
-	chunk->sample = pdata->start_sample;
-	chunk->data.resize(pdb->size);
-	memcpy(chunk->data.data(), pdb->data, pdb->size);
+	DecodeBinaryDataChunk chunk;
+	chunk.sample = pdata->start_sample;
+	chunk.data.assign(pdb->data, pdb->data + pdb->size);
+	{
+		lock_guard<mutex> lock(ds->output_mutex_);
+		bin_class->chunks.push_back(std::move(chunk));
+	}
 
 	Decoder* dec = ds->get_decoder_by_instance(srd_dec);
 

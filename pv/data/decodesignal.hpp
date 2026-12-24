@@ -202,8 +202,13 @@ public:
 		const Decoder* dec, uint32_t bin_class_id,
 		uint64_t start, uint64_t end,
 		vector<uint8_t> *dest) const;
-	const DecodeBinaryClass* get_binary_data_class(uint32_t segment_id,
-		const Decoder* dec, uint32_t bin_class_id) const;
+	/**
+	 * Copies the binary data chunks that dest doesn't have yet. dest must be
+	 * empty or hold chunks that were copied from the same binary class since
+	 * the last decode_reset().
+	 */
+	void get_new_binary_data_chunks(uint32_t segment_id, const Decoder* dec,
+		uint32_t bin_class_id, deque<DecodeBinaryDataChunk> &dest) const;
 
 	const deque<const Annotation*>* get_all_annotations_by_segment(uint32_t segment_id) const;
 
@@ -255,6 +260,10 @@ private:
 	/// output_mutex_ once per AnnotationFlushBatch annotations.
 	void flush_pending_annotations();
 	void insert_annotation(const PendingAnnotation& p);
+
+	/// Returns nullptr if there is none. output_mutex_ must be held.
+	const DecodeBinaryClass* find_binary_class(uint32_t segment_id,
+		const Decoder* dec, uint32_t bin_class_id) const;
 
 	/// Locks output_mutex_ for a GUI-side reader. A flush in progress gives
 	/// way to it between batches instead of re-taking the lock first.

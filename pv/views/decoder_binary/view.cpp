@@ -179,6 +179,11 @@ void View::add_decode_signal(shared_ptr<data::DecodeSignal> signal)
 		this, SLOT(on_decoder_stacked(void*)));
 	connect(signal.get(), SIGNAL(decoder_removed(void*)),
 		this, SLOT(on_decoder_removed(void*)));
+	connect(signal.get(), &data::DecodeSignal::decode_reset, this,
+		[this, s = signal.get()]() {
+			if (s == signal_)
+				clear_data();
+		});
 
 	// Add all decoders provided by this signal
 	auto stack = signal->decoder_stack();
@@ -233,9 +238,16 @@ void View::reset_data()
 	signal_ = nullptr;
 	decoder_ = nullptr;
 	bin_class_id_ = 0;
-	binary_data_exists_ = false;
+	clear_data();
 
 	hex_view_->clear();
+}
+
+void View::clear_data()
+{
+	binary_data_exists_ = false;
+	binary_data_.chunks.clear();
+	hex_view_->set_data(&binary_data_);
 }
 
 void View::update_data()
@@ -243,10 +255,10 @@ void View::update_data()
 	if (!signal_)
 		return;
 
-	const DecodeBinaryClass* bin_class =
-		signal_->get_binary_data_class(current_segment_, decoder_, bin_class_id_);
+	signal_->get_new_binary_data_chunks(current_segment_, decoder_, bin_class_id_,
+		binary_data_.chunks);
 
-	hex_view_->set_data(bin_class);
+	hex_view_->set_data(&binary_data_);
 
 	if (!binary_data_exists_)
 		return;
@@ -390,6 +402,7 @@ void View::on_selected_decoder_changed(int index)
 void View::on_selected_class_changed(int index)
 {
 	bin_class_id_ = class_selector_->itemData(index).value<uint32_t>();
+	clear_data();
 
 	binary_data_exists_ = (signal_) ?
 		signal_->get_binary_data_chunk_count(current_segment_, decoder_, bin_class_id_) :
