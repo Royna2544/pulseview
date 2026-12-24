@@ -20,6 +20,7 @@
 #include "devicemanager.hpp"
 #include "session.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <functional>
 #include <memory>
@@ -263,15 +264,31 @@ list< shared_ptr<devices::HardwareDevice> >
 DeviceManager::add_scanned_devices(shared_ptr<Driver> driver,
 	const vector< shared_ptr<sigrok::HardwareDevice> > &found)
 {
-	list< shared_ptr<devices::HardwareDevice> > driver_devices;
+	list< shared_ptr<devices::HardwareDevice> > driver_devices, in_use;
 
 	// Remove any device instances from this driver from the device
 	// list. They will not be valid after the scan.
+	// Keep those that a session uses: many can't be found while they are
+	// open (serial ports are locked, for instance), and the session would
+	// be left with a device that is no longer listed.
 	devices_.remove_if([&](shared_ptr<devices::HardwareDevice> device) {
-		return device->hardware_device()->driver() == driver; });
+		if (device->hardware_device()->driver() != driver)
+			return false;
+		if (!device->is_in_use())
+			return true;
+		in_use.push_back(device);
+		return false;
+	});
 
 	// Add the scanned devices to the main list, set display names and sort.
 	for (const shared_ptr<sigrok::HardwareDevice>& device : found) {
+		// Others are found although they are open, they are listed already
+		const string connection_id = device->connection_id();
+		if (!connection_id.empty() && std::any_of(in_use.begin(), in_use.end(),
+			[&](const shared_ptr<devices::HardwareDevice>& d) {
+				return d->hardware_device()->connection_id() == connection_id; }))
+			continue;
+
 		const shared_ptr<devices::HardwareDevice> d(
 			new devices::HardwareDevice(context_, device));
 		driver_devices.push_back(d);
@@ -279,6 +296,7 @@ DeviceManager::add_scanned_devices(shared_ptr<Driver> driver,
 
 	devices_.insert(devices_.end(), driver_devices.begin(),
 		driver_devices.end());
+	driver_devices.insert(driver_devices.end(), in_use.begin(), in_use.end());
 	devices_.sort(bind(&DeviceManager::compare_devices, this, _1, _2));
 	driver_devices.sort(bind(
 		&DeviceManager::compare_devices, this, _1, _2));

@@ -20,6 +20,8 @@
 #ifndef PULSEVIEW_PV_DEVICES_HARDWAREDEVICE_HPP
 #define PULSEVIEW_PV_DEVICES_HARDWAREDEVICE_HPP
 
+#include <atomic>
+
 #include "device.hpp"
 
 using std::shared_ptr;
@@ -59,9 +61,22 @@ public:
 
 	void close();
 
+	/**
+	 * Tells whether the device is still there. A session that finds its
+	 * device disconnected says so here, open() resets it.
+	 */
+	void set_connected(bool connected);
+
+	/**
+	 * Returns true while a session has the device open and can use it,
+	 * i.e. it wasn't disconnected.
+	 */
+	bool is_in_use() const;
+
 private:
 	const shared_ptr<sigrok::Context> context_;
-	bool device_open_;
+	// Written on the session's device thread and read on the GUI thread
+	std::atomic<bool> device_open_, connected_;
 };
 
 } // namespace devices

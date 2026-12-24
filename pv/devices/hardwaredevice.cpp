@@ -42,7 +42,8 @@ namespace devices {
 HardwareDevice::HardwareDevice(const shared_ptr<sigrok::Context> &context,
 	shared_ptr<sigrok::HardwareDevice> device) :
 	context_(context),
-	device_open_(false)
+	device_open_(false),
+	connected_(true)
 {
 	device_ = device;
 }
@@ -122,6 +123,7 @@ void HardwareDevice::open()
 		throw QString(e.what());
 	}
 
+	connected_ = true;
 	device_open_ = true;
 
 	// Set up the session
@@ -138,6 +140,16 @@ void HardwareDevice::close()
 		session_->remove_devices();
 
 	device_open_ = false;
+}
+
+void HardwareDevice::set_connected(bool connected)
+{
+	connected_ = connected;
+}
+
+bool HardwareDevice::is_in_use() const
+{
+	return device_open_ && connected_;
 }
 
 } // namespace devices

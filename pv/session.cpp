@@ -1688,6 +1688,9 @@ void Session::set_device_connection(const sigrok::ConnectionState *state)
 
 	device_connection_ = connection;
 
+	if (auto hw_device = dynamic_pointer_cast<devices::HardwareDevice>(device_))
+		hw_device->set_connected(connection == DeviceConnected);
+
 	switch (connection) {
 	case DeviceConnected:
 		qInfo() << "Device is connected";
@@ -1747,6 +1750,9 @@ void Session::reconnect_device(function<void (bool)> on_ready)
 	save_setup(*setup);
 	const vector< pair<const ConfigKey*, VariantBase> > config =
 		settable_config(sr_device);
+
+	// Have the scan replace it
+	old_device->set_connected(false);
 
 	reconnecting_ = true;
 	device_changed();
