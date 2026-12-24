@@ -3,7 +3,7 @@ name: Build PulseView artifacts
 on:
   push:                # A new commit on the fork's branch
     branches:
-      - responsive-acquisition
+      - master
   schedule:            # Nightly, 18:00 UTC; skipped when nothing changed
     - cron: "0 18 * * *"
   workflow_dispatch:   # Started manually from github
@@ -27,7 +27,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           # Keep in sync with LIBSIGROK*_REPO/LIBSIGROK*_BRANCH in the build workflow
           LIBSIGROK_REPO: https://github.com/Royna2544/libsigrok.git
-          LIBSIGROK_BRANCH: responsive-acquisition
+          LIBSIGROK_BRANCH: master
           LIBSIGROKDECODE_REPO: https://github.com/Royna2544/libsigrokdecode.git
           LIBSIGROKDECODE_BRANCH: native-decoders
         run: |
